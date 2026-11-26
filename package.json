@@ -1,0 +1,53 @@
+{
+  "name": "dsh-link",
+  "version": "0.1.0",
+  "description": "Connect your phone to DeepSeek Harness on your computer: LAN + public tunnel, real-time session sync, Android client.",
+  "type": "module",
+  "main": "src/plugin.js",
+  "bin": {
+    "dsh-link": "bin/dsh-link.mjs"
+  },
+  "exports": {
+    ".": "./src/plugin.js",
+    "./service": "./src/service.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "bin",
+    "src",
+    "client",
+    "mobile",
+    "cordis.patch.yml"
+  ],
+  "scripts": {
+    "start": "node bin/dsh-link.mjs",
+    "start:all": "node bin/start-all.mjs",
+    "test": "node --test tests/*.test.js",
+    "build:android": "node android/build.mjs"
+  },
+  "dependencies": {
+    "dsh-link": "file:",
+    "qrcode": "^1.5.4"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/cordis": "^4.0.1"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "license": "MIT",
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "inject": [
+        "@deepseek-ai/dsh-client-connection",
+        "@deepseek-ai/dsh-client-ui-slots",
+        "@deepseek-ai/dsh-client-ui-layout",
+        "@deepseek-ai/dsh-client-locale"
+      ],
+      "platform": "web"
+    }
+  }
+}

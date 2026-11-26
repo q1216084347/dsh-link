@@ -1,0 +1,463 @@
+// HTTP / WebSocket 反向代理：把手机请求改写成 loopback 权威后转给本机 dsh web。
+// DSH 的浏览器信任栅栏只认 loopback，所以 Host / Origin / Referer 都改写为
+// 127.0.0.1:<dshPort>，WS 升级也原样透传，保证流式输出和双向操作实时同步。
+
+import { createServer } from 'node:http';
+import { request as httpRequest } from 'node:http';
+import { readFile, stat } from 'node:fs/promises';
+import { join, extname, normalize } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { checkAccess, classifyHost, clientIp, createRateLimiter, disabledPageHtml, isLoopbackHost, loginPageHtml, policyHost, sessionCookie, upstreamErrorHtml } from './core.js';
+import { MOBILE_INJECTION } from './mobile-inject.js';
+
+const MIME = {
+  '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8', '.json': 'application/json; charset=utf-8',
+  '.webmanifest': 'application/manifest+json; charset=utf-8',
+  '.svg': 'image/svg+xml', '.png': 'image/png', '.jpg': 'image/jpeg', '.ico': 'image/x-icon',
+};
+
+// 局域网关闭后仍必须保留的「管理入口」：手机靠这些接口重新开启局域网/公网。
+// health/upstream 不在此列——它们要准确反映「局域网不可访问」。
+const LAN_MANAGEMENT_PATHS = new Set([
+  '/dsh-link/admin', '/dsh-link/status', '/dsh-link/rpc', '/dsh-link-login',
+]);
+
+// 这些接口自身会鉴权，但此前绕过了 proxy 的限速。?token= 也走这里，
+// 必须同步做失败计数，否则管理接口会成为无限速的 PIN 爆破入口。
+const PROTECTED_MANAGEMENT_PATHS = new Set([
+  '/dsh-link/admin', '/dsh-link/status', '/dsh-link/rpc',
+]);
+
+function stripDesktopMarkers(pathWithQuery) {
+  try {
+    const u = new URL(pathWithQuery, 'http://dsh.invalid');
+    let changed = false;
+    for (const k of [...u.searchParams.keys()]) {
+      if (k.startsWith('dsh-desktop-')) { u.searchParams.delete(k); changed = true; }
+    }
+    return changed ? `${u.pathname}${u.search}` : pathWithQuery;
+  } catch { return pathWithQuery; }
+}
+
+function hasDshAuthCookie(cookieHeader) {
+  return /dsh-auth-/.test(String(cookieHeader ?? ''));
+}
+
+function withLaunchToken(pathWithQuery, method, cookieHeader, launchToken) {
+  if (method !== 'GET' || !launchToken) return pathWithQuery;
+  try {
+    const u = new URL(pathWithQuery, 'http://dsh.invalid');
+    if (u.pathname !== '/' || hasDshAuthCookie(cookieHeader)) return pathWithQuery;
+    u.searchParams.set('token', launchToken);
+    return `${u.pathname}${u.search}`;
+  } catch { return pathWithQuery; }
+}
+
+function injectIntoHtml(body, injection) {
+  if (!injection) return body;
+  const text = body.toString('utf8');
+  const at = text.search(/<head[^>]*>/i);
+  if (at >= 0) {
+    const end = text.indexOf('>', at) + 1;
+    return Buffer.from(text.slice(0, end) + injection + text.slice(end));
+  }
+  return Buffer.from(injection + text);
+}
+
+function writeUnauthorized(res, { isPublic, error = '', retryAfter = 0, next = '/' }) {
+  res.writeHead(error === 'locked' ? 429 : 401, {
+    'content-type': 'text/html; charset=utf-8',
+    'cache-control': 'no-store',
+    ...(retryAfter ? { 'retry-after': String(retryAfter) } : {}),
+  });
+  res.end(loginPageHtml({ isPublic, error, retryAfter, next }));
+}
+
+const WS_PING = Buffer.from([0x89, 0x00]);
+
+function attachHeartbeat(socket, { intervalMs = 30_000, missLimit = 8 } = {}) {
+  let misses = 0;
+  let stopped = false;
+  const onData = () => { misses = 0; };
+  const timer = setInterval(() => {
+    if (stopped) return;
+    if (!socket.destroyed) { try { socket.write(WS_PING); } catch { /* ignore */ } }
+    if (missLimit <= 0) return;
+    if (++misses >= missLimit) socket.destroy();
+  }, intervalMs);
+  timer.unref?.();
+  socket.on('data', onData);
+  const cleanup = () => {
+    if (stopped) return;
+    stopped = true;
+    clearInterval(timer);
+    socket.off('data', onData);
+  };
+  socket.on('close', cleanup);
+  socket.on('error', cleanup);
+}
+
+/**
+ * 创建网关代理。
+ * @param {object} opts
+ * @param {number} opts.port 网关监听端口
+ * @param {{host:string,port:number}} opts.upstream dsh web 上游
+ * @param {object} opts.settings createSettings() 返回值
+ * @param {string} opts.sessionKey 进程级会话密钥
+ * @param {() => string} opts.launchToken 从 DSH connection 服务取一次性启动 token
+ * @param {string} opts.mobileDir PWA 静态目录
+ * @param {(msg:string)=>void} opts.log 日志
+ */
+export function createGatewayProxy({
+  port = 3082,
+  host = '0.0.0.0',
+  upstream = { host: '127.0.0.1', port: 3080 },
+  settings,
+  sessionKey,
+  launchToken = () => '',
+  mobileDir = fileURLToPath(new URL('../mobile/', import.meta.url)),
+  log = () => {},
+  injection = MOBILE_INJECTION,
+  rateLimit = {},
+  heartbeat = {},
+  routes = {},
+} = {}) {
+  const limiter = createRateLimiter(rateLimit);
+  const authCookieNames = new Set();
+  const sockets = new Set();
+  const upstreamSockets = new Set();
+
+  function upstreamHeaders(req, authority) {
+    const headers = { ...req.headers };
+    headers.host = authority;
+    headers.origin = `http://${authority}`;
+    headers.referer = `http://${authority}/`;
+    headers['sec-fetch-site'] = 'same-origin';
+    headers['accept-encoding'] = 'identity';
+    delete headers['cf-connecting-ip'];
+    delete headers['x-forwarded-for'];
+    delete headers['x-forwarded-host'];
+    delete headers['x-forwarded-proto'];
+    return headers;
+  }
+
+  async function serveStatic(req, res, pathname) {
+    if (req.method !== 'GET' && req.method !== 'HEAD') { res.writeHead(405); res.end(); return; }
+    const clean = normalize(pathname).replace(/^([/\\]|\.\.[/\\])+/, '');
+    let file = join(mobileDir, clean || 'index.html');
+    try {
+      const info = await stat(file);
+      if (info.isDirectory()) file = join(file, 'index.html');
+      const body = await readFile(file);
+      const ext = extname(file).toLowerCase();
+      res.writeHead(200, {
+        'content-type': MIME[ext] || 'application/octet-stream',
+        'cache-control': ext === '.html' ? 'no-cache' : 'public, max-age=3600',
+      });
+      res.end(req.method === 'HEAD' ? undefined : body);
+    } catch {
+      res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' });
+      res.end('not found');
+    }
+  }
+
+  const server = createServer((req, res) => {
+    void (async () => {
+      try {
+        const rawUrl = req.url || '/';
+        let pathname = '/';
+        try { pathname = new URL(rawUrl, 'http://x').pathname; } catch { /* ignore */ }
+
+        // PWA 静态入口（配对首页），不需要密码；配对后才拿到带 token 的地址。
+        if (pathname === '/app' || pathname.startsWith('/app/')) {
+          await serveStatic(req, res, pathname === '/app' ? '/index.html' : pathname.slice(4));
+          return;
+        }
+
+        const host = policyHost(req, String(req.headers.host ?? ''));
+        const hostKind = classifyHost(host);
+
+        // 局域网关闭时，探测类 API（health/upstream）对局域网来源关闭，避免手机误显示在线。
+        // 但控制台/登录/RPC 必须保留，否则手机端一旦关闭局域网就再也打不开设置页。
+        // loopback（含隧道回连）与公网不受此开关影响。
+        if (hostKind === 'lan' && !settings.lanEnabled
+          && pathname.startsWith('/dsh-link/') && !LAN_MANAGEMENT_PATHS.has(pathname)) {
+          res.writeHead(403, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
+          res.end(disabledPageHtml());
+          return;
+        }
+
+        // 管理接口与 ?token= 直达共用同一套限速，避免从这里无限次猜 PIN。
+        if (PROTECTED_MANAGEMENT_PATHS.has(pathname) && hostKind !== 'loopback') {
+          const ip = clientIp(req);
+          const state = limiter.status(ip);
+          if (state.locked) {
+            if (pathname === '/dsh-link/admin') {
+              writeUnauthorized(res, { isPublic: hostKind === 'public', error: 'locked', retryAfter: state.retryAfter });
+            } else {
+              res.writeHead(429, {
+                'content-type': 'application/json; charset=utf-8',
+                'cache-control': 'no-store',
+                'retry-after': String(state.retryAfter),
+              });
+              res.end('{"error":"locked"}');
+            }
+            return;
+          }
+          const guard = checkAccess(req, { host, sessionKey, settings });
+          if (!guard.ok) {
+            let mayGuess = false;
+            try { mayGuess = new URL(rawUrl, 'http://x').searchParams.has('token'); } catch { /* ignore */ }
+            if (mayGuess && submittedToken(rawUrl) !== guard.token) {
+              limiter.record(ip);
+              log(`dsh-link: bad management ?token= from ${ip}`);
+            }
+          } else {
+            limiter.clear(ip);
+          }
+        }
+
+        // 额外注册的本地路由（status / RPC / health），由 service 层提供。
+        if (routes[pathname]) {
+          // 把策略 Host 传给路由，避免管理接口自行解析可伪造的 Host 头。
+          await routes[pathname](req, res, { host, hostKind });
+          return;
+        }
+
+        // 局域网总开关：拦普通代理请求，但保留管理入口供手机重新开启。
+        if (hostKind === 'lan' && !settings.lanEnabled && !LAN_MANAGEMENT_PATHS.has(pathname)) {
+          res.writeHead(403, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
+          res.end(disabledPageHtml());
+          return;
+        }
+
+        const access = checkAccess(req, { host, sessionKey, settings });
+        const ip = clientIp(req);
+
+        // 登录提交：限速 → 校验 → 种持久 cookie → 回首页。
+        if (pathname === '/dsh-link-login' && req.method === 'POST') {
+          const state = limiter.status(ip);
+          if (state.locked) {
+            writeUnauthorized(res, { isPublic: hostKind === 'public', error: 'locked', retryAfter: state.retryAfter });
+            return;
+          }
+          let body = '';
+          for await (const chunk of req) {
+            body += chunk;
+            if (body.length > 1024) { req.destroy(); return; }
+          }
+          const final = limiter.status(ip);
+          if (final.locked) {
+            writeUnauthorized(res, { isPublic: hostKind === 'public', error: 'locked', retryAfter: final.retryAfter });
+            return;
+          }
+          let submitted = '';
+          let nextPath = '/';
+          try {
+            const form = new URLSearchParams(body);
+            submitted = form.get('token') || '';
+            nextPath = form.get('next') || '/';
+          } catch { /* ignore */ }
+          // 只允许站内相对路径，避免把登录页变成开放重定向。
+          if (!/^\/(?!\/)/.test(nextPath) || nextPath.includes('\\') || nextPath.startsWith('/dsh-link-login')) {
+            nextPath = '/';
+          }
+          if (submitted === access.token) {
+            limiter.clear(ip);
+            res.writeHead(302, {
+              location: nextPath === '/' ? '/?dsh-link-auth=1' : nextPath,
+              'set-cookie': sessionCookie(access.token, sessionKey, hostKind),
+              'cache-control': 'no-store',
+            });
+            res.end();
+          } else {
+            limiter.record(ip);
+            log(`dsh-link: login failed from ${ip}`);
+            writeUnauthorized(res, { isPublic: hostKind === 'public', error: 'wrong', next: nextPath });
+          }
+          return;
+        }
+
+        if (!access.ok) {
+          let mayGuess = false;
+          try { mayGuess = new URL(rawUrl, 'http://x').searchParams.has('token'); } catch { /* ignore */ }
+          const state = limiter.status(ip);
+          if (state.locked) {
+            writeUnauthorized(res, { isPublic: hostKind === 'public', error: 'locked', retryAfter: state.retryAfter });
+            return;
+          }
+          if (mayGuess && submittedToken(rawUrl) !== access.token) {
+            limiter.record(ip);
+            log(`dsh-link: bad ?token= from ${ip}`);
+          }
+          writeUnauthorized(res, { isPublic: hostKind === 'public', next: rawUrl });
+          return;
+        }
+        limiter.clear(ip);
+
+        // ?token= 直达：在首个响应上种 cookie，后续子资源与 WS 自动携带。
+        if (access.rawToken) {
+          const originalWriteHead = res.writeHead.bind(res);
+          let patched = false;
+          res.writeHead = (code, headers = {}) => {
+            if (!patched) {
+              patched = true;
+              const upstreamCookies = headers['set-cookie'];
+              const cookies = Array.isArray(upstreamCookies)
+                ? upstreamCookies.slice()
+                : upstreamCookies ? [upstreamCookies] : [];
+              // 不能覆盖上游 DSH Web 的登录 cookie，否则它会一直 303 回首页。
+              // 从 file:// 首页发起的顶层导航会被 Chromium 视作跨站，Strict cookie
+              // 在重定向后的请求里不会发送，因此把 DSH 登录 cookie 放宽到 Lax。
+              for (let i = 0; i < cookies.length; i += 1) {
+                if (/^dsh-auth-/i.test(cookies[i])) {
+                  cookies[i] = cookies[i].replace(/SameSite=Strict/i, 'SameSite=Lax');
+                }
+              }
+              cookies.push(sessionCookie(access.token, sessionKey, hostKind));
+              headers = { ...headers, 'set-cookie': cookies };
+            }
+            return originalWriteHead(code, headers);
+          };
+        }
+
+        // 构造发往 dsh web 的请求。
+        const authority = `${upstream.host}:${upstream.port}`;
+        let upstreamPath = stripDesktopMarkers(rawUrl);
+        if (pathname === '/' && new URL(rawUrl, 'http://x').searchParams.has('dsh-link-auth')) {
+          upstreamPath = withLaunchToken(upstreamPath, 'GET', req.headers.cookie, launchToken());
+        } else {
+          upstreamPath = withLaunchToken(upstreamPath, req.method, req.headers.cookie, launchToken());
+        }
+
+        const proxyReq = httpRequest({
+          hostname: upstream.host,
+          port: upstream.port,
+          method: req.method,
+          path: upstreamPath,
+          headers: upstreamHeaders(req, authority),
+        }, (proxyRes) => {
+          const headers = { ...proxyRes.headers };
+          // 远程页面要注入移动端补丁，必须去掉 CSP；同时不做压缩以便注入。
+          for (const key of Object.keys(headers)) {
+            if (/^content-security-policy/i.test(key) || /^x-frame-options/i.test(key)) delete headers[key];
+          }
+          const isHtml = /(^|\/)html/i.test(String(headers['content-type'] || ''));
+          const compressed = /(gzip|br|deflate)/i.test(String(headers['content-encoding'] || ''));
+          res.writeHead(proxyRes.statusCode || 502, headers);
+          const chunks = [];
+          proxyRes.on('data', (chunk) => {
+            if (isHtml && !compressed && !headers['content-length']) {
+              chunks.push(chunk);
+            } else {
+              res.write(chunk);
+            }
+          });
+          proxyRes.on('end', () => {
+            if (chunks.length) {
+              res.end(injectIntoHtml(Buffer.concat(chunks), injection));
+            } else {
+              res.end();
+            }
+          });
+          proxyRes.on('error', () => res.end());
+        });
+        proxyReq.on('error', (err) => {
+          log(`dsh-link: upstream error ${err?.message || err}`);
+          if (!res.headersSent) {
+            res.writeHead(502, {
+              'content-type': 'text/html; charset=utf-8',
+              'cache-control': 'no-store',
+            });
+            res.end(upstreamErrorHtml(upstream.port));
+          }
+        });
+        req.pipe(proxyReq);
+        res.on('close', () => { if (!res.writableEnded) proxyReq.destroy(); });
+      } catch (err) {
+        log(`dsh-link: proxy failure ${err?.message || err}`);
+        if (!res.headersSent) res.writeHead(500, { 'content-type': 'text/plain; charset=utf-8' });
+        res.end('gateway error');
+      }
+    })();
+  });
+
+  server.on('connection', (socket) => {
+    sockets.add(socket);
+    socket.on('close', () => sockets.delete(socket));
+  });
+
+  // WebSocket 透传：DSH 的事件流 / RPC 都走这里，必须原样转发。
+  server.on('upgrade', (req, clientSocket, head) => {
+    try {
+      const host = policyHost(req, String(req.headers.host ?? ''));
+      const hostKind = classifyHost(host);
+      // 局域网总开关必须同时管住 HTTP 和 WebSocket，否则关闭后 DSH 事件流仍可透传。
+      if (hostKind === 'lan' && !settings.lanEnabled) {
+        clientSocket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
+        clientSocket.destroy();
+        return;
+      }
+      const access = checkAccess(req, { host, sessionKey, settings });
+      if (!access.ok) {
+        clientSocket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
+        clientSocket.destroy();
+        return;
+      }
+      const authority = `${upstream.host}:${upstream.port}`;
+      const path = withLaunchToken(stripDesktopMarkers(req.url || '/'), 'GET', req.headers.cookie, launchToken());
+      const headers = upstreamHeaders(req, authority);
+      // WS 握手不能带 identity 压缩声明；保留协议相关头。
+      delete headers['accept-encoding'];
+      headers.upgrade = 'websocket';
+      headers.connection = 'Upgrade';
+      const upReq = httpRequest({ hostname: upstream.host, port: upstream.port, method: 'GET', path, headers });
+      upReq.on('upgrade', (upRes, upSocket, upHead) => {
+        upstreamSockets.add(upSocket);
+        upSocket.on('close', () => upstreamSockets.delete(upSocket));
+        let raw = `HTTP/1.1 ${upRes.statusCode || 101} ${upRes.statusMessage || 'Switching Protocols'}\r\n`;
+        for (const [k, v] of Object.entries(upRes.headers)) {
+          if (Array.isArray(v)) for (const item of v) raw += `${k}: ${item}\r\n`;
+          else if (v !== undefined) raw += `${k}: ${v}\r\n`;
+        }
+        raw += '\r\n';
+        clientSocket.write(raw);
+        if (upHead?.length) clientSocket.write(upHead);
+        if (head?.length) upSocket.write(head);
+        upSocket.pipe(clientSocket);
+        clientSocket.pipe(upSocket);
+        attachHeartbeat(clientSocket, heartbeat);
+        const cleanup = () => { upSocket.destroy(); clientSocket.destroy(); };
+        clientSocket.on('close', cleanup);
+        upSocket.on('close', cleanup);
+        clientSocket.on('error', () => upSocket.destroy());
+        upSocket.on('error', () => clientSocket.destroy());
+      });
+      upReq.on('error', () => clientSocket.destroy());
+      upReq.end();
+    } catch {
+      clientSocket.destroy();
+    }
+  });
+
+  function listen() {
+    return new Promise((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(port, host, () => {
+        server.off('error', reject);
+        resolve({ port: server.address().port });
+      });
+    });
+  }
+  function close() {
+    for (const socket of sockets) socket.destroy();
+    for (const socket of upstreamSockets) socket.destroy();
+    return new Promise((resolve) => server.close(() => resolve()));
+  }
+  return { server, listen, close, authCookieNames };
+}
+
+function submittedToken(rawUrl) {
+  try { return new URL(rawUrl, 'http://x').searchParams.get('token') || ''; } catch { return ''; }
+}

@@ -1,0 +1,26 @@
+# 本地缓存与临时文件
+.cache/
+.workbuddy/
+_logs/
+_update-notifier-last-checked
+*.log
+
+# 依赖（任意层级）
+node_modules/
+
+# 构建产物
+dist/
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+*.apk
+
+# 第三方参考仓库（含独立 .git）
+reference/
+
+# 编辑器 / 系统文件
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

@@ -1,0 +1,155 @@
+<!doctype html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
+<meta name="theme-color" content="#5b7cfa">
+<!-- 首页是唯一可调用 DshNative 桥的页面，禁止嵌入任何远程 frame。 -->
+<meta http-equiv="Content-Security-Policy" content="frame-src 'none'; object-src 'none'">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<title>DSH Link · 电脑会话远程控制</title>
+<link rel="manifest" href="./manifest.webmanifest">
+<link rel="icon" href="./icons/icon-192.png">
+<link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+<div class="app">
+  <header class="topbar">
+    <div class="brand">
+      <span class="logo"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M10 13a5 5 0 0 0 7.1.1l2-2a5 5 0 0 0-7.1-7.1l-1.1 1.1"/><path d="M14 11a5 5 0 0 0-7.1-.1l-2 2A5 5 0 0 0 12 20l1.1-1.1"/></svg></span>
+      <span class="brand-text">DSH Link<small>REMOTE SESSIONS</small></span>
+    </div>
+    <button id="btnAdmin" class="icon-btn" aria-label="打开控制台" title="打开控制台">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .34 1.88l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.7 1.7 0 0 0-1.88-.34 1.7 1.7 0 0 0-1.03 1.56V21a2 2 0 1 1-4 0v-.09A1.7 1.7 0 0 0 9 19.4a1.7 1.7 0 0 0-1.88.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.7 1.7 0 0 0 4.6 15a1.7 1.7 0 0 0-1.56-1.03H3a2 2 0 1 1 0-4h.09A1.7 1.7 0 0 0 4.6 9a1.7 1.7 0 0 0-.34-1.88l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.7 1.7 0 0 0 9 4.6a1.7 1.7 0 0 0 1.03-1.56V3a2 2 0 1 1 4 0v.09A1.7 1.7 0 0 0 15 4.6a1.7 1.7 0 0 0 1.88-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.7 1.7 0 0 0 19.4 9v.01A1.7 1.7 0 0 0 21 10.03H21a2 2 0 1 1 0 4h-.09A1.7 1.7 0 0 0 19.4 15z"/></svg>
+    </button>
+  </header>
+
+  <main>
+    <section id="home" class="view">
+      <div class="hero">
+        <div class="hero-copy">
+          <span class="eyebrow">LIVE · 实时连接</span>
+          <h1>电脑上的会话<br><em>装进口袋</em></h1>
+          <p>与桌面 DSH 使用同一份数据，手机随时查看与操作。</p>
+        </div>
+        <div class="hero-art" aria-hidden="true">
+          <svg viewBox="0 0 180 150" fill="none">
+            <defs><linearGradient id="g1" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#8ea6ff"/><stop offset="1" stop-color="#4f6ef7"/></linearGradient></defs>
+            <rect x="18" y="22" width="100" height="66" rx="8" fill="#fff" stroke="#dfe5f5" stroke-width="2"/>
+            <rect x="25" y="30" width="86" height="50" rx="4" fill="#f4f7ff"/>
+            <rect x="25" y="30" width="86" height="9" rx="4" fill="#e8edff"/>
+            <circle cx="31" cy="34.5" r="1.8" fill="#c3cffb"/><circle cx="37" cy="34.5" r="1.8" fill="#c3cffb"/>
+            <rect x="31" y="45" width="52" height="4" rx="2" fill="#cdd8f6"/>
+            <rect x="31" y="54" width="70" height="4" rx="2" fill="#dce3f7"/>
+            <rect x="31" y="63" width="42" height="4" rx="2" fill="#dce3f7"/>
+            <path d="M10 92h116l-8 8H18l-8-8z" fill="#e6ebfa"/>
+            <rect x="108" y="58" width="52" height="84" rx="11" fill="#fff" stroke="#dfe5f5" stroke-width="2"/>
+            <rect x="114" y="66" width="40" height="66" rx="6" fill="url(#g1)" opacity=".14"/>
+            <rect x="119" y="74" width="30" height="4" rx="2" fill="#9fb2f5"/>
+            <rect x="119" y="84" width="24" height="4" rx="2" fill="#c2cff8"/>
+            <rect x="119" y="94" width="30" height="4" rx="2" fill="#c2cff8"/>
+            <rect x="119" y="108" width="30" height="14" rx="7" fill="#5b7cfa"/>
+            <path d="M94 55c8-8 18-8 26 0" stroke="#5b7cfa" stroke-width="2.5" stroke-linecap="round" stroke-dasharray="3 5"/>
+            <circle cx="107" cy="55" r="3.5" fill="#5b7cfa"/>
+          </svg>
+        </div>
+      </div>
+
+      <div id="statusStrip" class="status-strip">
+        <span class="pulse"></span><span id="statusText">正在检测连接…</span>
+      </div>
+
+      <div class="section-head">
+        <h2>已配对电脑</h2>
+        <span id="connCount" class="count">0 台</span>
+      </div>
+      <div id="connections" class="cards"></div>
+
+      <div class="cta-row">
+        <button id="btnAdd" class="btn primary">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
+          添加电脑
+        </button>
+        <button id="btnScan" class="btn secondary">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M4 8V6a2 2 0 0 1 2-2h2M16 4h2a2 2 0 0 1 2 2v2M20 16v2a2 2 0 0 1-2 2h-2M8 20H6a2 2 0 0 1-2-2v-2M4 12h16"/></svg>
+          扫码配对
+        </button>
+      </div>
+
+      <div class="info-card">
+        <div class="info-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20 11a8 8 0 0 0-14.9-4M4 13a8 8 0 0 0 14.9 4"/><path d="M4 4v5h5M20 20v-5h-5"/></svg></div>
+        <div class="info-body">
+          <h3>数据是实时同步的吗？</h3>
+          <p>手机打开的是电脑上的 DSH Web 本身，不是复制的会话。会话、消息和审批都是同一份。</p>
+          <button id="btnSyncInfo" class="link-btn">查看同步边界 →</button>
+        </div>
+      </div>
+    </section>
+
+    <section id="addForm" class="view hidden">
+      <div class="form-head">
+        <button id="btnCancel" class="back" aria-label="返回">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m15 18-6-6 6-6"/></svg>
+        </button>
+        <div><span class="eyebrow">PAIR DEVICE</span><h2>添加电脑</h2></div>
+      </div>
+      <div class="form-card">
+        <label for="hostInput">网关地址</label>
+        <input id="hostInput" type="url" inputmode="url" placeholder="http://192.168.1.10:3082" autocapitalize="none" autocomplete="off" spellcheck="false">
+        <p class="field-hint">在电脑端「远程连接」页可复制局域网或公网地址</p>
+        <label for="pinInput">访问密码</label>
+        <input id="pinInput" type="text" inputmode="numeric" placeholder="8 位访问密码" autocapitalize="none" autocomplete="off" spellcheck="false">
+        <p id="formError" class="error"></p>
+        <button id="btnConnect" class="btn primary wide">连接并打开 DSH</button>
+        <p class="fineprint">二维码和连接地址都不含密码；密码只保存在本机，用于下次一键连接。</p>
+      </div>
+    </section>
+
+    <section id="scanView" class="view hidden">
+      <div class="form-head">
+        <button id="btnScanCancel" class="back" aria-label="返回">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m15 18-6-6 6-6"/></svg>
+        </button>
+        <div><span class="eyebrow">SCAN QR CODE</span><h2>扫码配对</h2></div>
+      </div>
+      <div class="form-card scan-card">
+        <div id="scanBox" class="scanbox"><span>正在启动相机…</span></div>
+        <p class="field-hint">扫描电脑端控制台里的二维码会自动填入地址；出于安全考虑，密码需手动输入</p>
+        <button id="btnScanManual" class="btn secondary wide">手动输入</button>
+      </div>
+    </section>
+  </main>
+
+  <footer>DSH Link · 会话留在电脑，控制在手心</footer>
+</div>
+
+<div id="syncModal" class="modal hidden">
+  <div class="modal-box">
+    <span class="eyebrow">HOW SYNC WORKS</span>
+    <h3>同屏，而不是同步副本</h3>
+    <p>手机端通过网关直接打开电脑上的 DSH Web，HTTP 请求和 WebSocket 都实时转发。因此你看到的会话列表、消息、流式输出、工具审批与桌面是同一份数据。</p>
+    <ul>
+      <li><b>会同步：</b>电脑端的会话内容、消息、模型调用过程与审批操作。</li>
+      <li><b>不会同步：</b>电脑关机或 DSH 退出后的离线数据——手机不保存会话副本。</li>
+      <li><b>取决于电脑：</b>手机无法替代桌面端的本地文件、系统权限与原生窗口。</li>
+    </ul>
+    <button id="btnSyncClose" class="btn primary wide">明白了</button>
+  </div>
+</div>
+
+<div id="toast" class="toast"></div>
+
+<div id="connecting" class="connecting hidden" role="status" aria-live="polite">
+  <div class="connecting-card">
+    <div class="connecting-logo"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M10 13a5 5 0 0 0 7.1.1l2-2a5 5 0 0 0-7.1-7.1l-1.1 1.1"/><path d="M14 11a5 5 0 0 0-7.1-.1l-2 2A5 5 0 0 0 12 20l1.1-1.1"/></svg></div>
+    <div class="connecting-title">正在连接电脑</div>
+    <div id="connectingText" class="connecting-sub">正在验证访问密码…</div>
+    <div class="connecting-spinner"></div>
+    <div class="connecting-tip">保持当前页面，电脑需开机并运行 DSH Web</div>
+  </div>
+</div>
+
+<script src="./app.js" type="module"></script>
+</body>
+</html>
