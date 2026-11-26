@@ -23,7 +23,8 @@
     "start": "node bin/dsh-link.mjs",
     "start:all": "node bin/start-all.mjs",
     "test": "node --test tests/*.test.js",
-    "build:android": "node android/build.mjs"
+    "build:android": "node android/build.mjs",
+    "build:android:release": "node android/build-release.mjs"
   },
   "dependencies": {
     "dsh-link": "file:",

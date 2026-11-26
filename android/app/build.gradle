@@ -2,6 +2,14 @@ plugins {
     id 'com.android.application'
 }
 
+def releaseKeystoreFile = rootProject.file('../.cache/keystore/dsh-link-release.jks')
+def releasePropsFile = rootProject.file('../.cache/keystore/release.properties')
+def releaseProps = new Properties()
+if (releasePropsFile.exists()) {
+    releasePropsFile.withInputStream { releaseProps.load(it) }
+}
+def hasReleaseSigning = releaseKeystoreFile.exists() && releaseProps.getProperty('password')
+
 android {
     namespace 'com.dshlink.app'
     compileSdk 35
@@ -14,8 +22,22 @@ android {
         versionName "0.1.0"
     }
 
+    signingConfigs {
+        release {
+            if (hasReleaseSigning) {
+                storeFile releaseKeystoreFile
+                storePassword releaseProps.getProperty('password')
+                keyAlias releaseProps.getProperty('alias', 'dsh-link')
+                keyPassword releaseProps.getProperty('password')
+            }
+        }
+    }
+
     buildTypes {
         release {
+            if (hasReleaseSigning) {
+                signingConfig signingConfigs.release
+            }
             minifyEnabled false
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
         }
