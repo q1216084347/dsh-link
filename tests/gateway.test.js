@@ -84,6 +84,7 @@ test('gateway proxies DSH web and enforces PIN auth', async () => {
     assert.match(html, /dsh-link-compat/);
     assert.match(html, /dsh-link-style/);
     assert.match(html, /dsh-link-splash/, 'mobile injection should cover DSH Web first-paint white screen');
+    assert.match(html, /data-dsh-link-quiet/, 'mobile injection should hide synthetic interrupted-turn notices');
     assert.match(html, /<title>DSH<\/title>/);
     const setCookie = Array.isArray(authed.headers['set-cookie']) ? authed.headers['set-cookie'][0] : authed.headers['set-cookie'];
     assert.ok(setCookie && setCookie.includes('dsh_link_session'));
@@ -418,6 +419,73 @@ test('tunnel hostname is validated before it can reach admin HTML or cloudflared
     assert.throws(() => settings.setTunnelConfig({ mode: 'named', hostname: 'x"><img src=x onerror=alert(1)>.com' }), /域名格式/);
     assert.equal(settings.setTunnelConfig({ mode: 'named', hostname: ' Demo.Example.COM ' }).hostname, 'demo.example.com');
   } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('desktop direct mode signs upstream DSH cookie and follows live process port', async () => {
+  const home = testHome('dsh-link-desktop-');
+  const desktopPort = 13210;
+  const port = 13212;
+  const secret = Buffer.alloc(32, 7);
+  const mock = createServer((req, res) => {
+    const cookie = String(req.headers.cookie || '');
+    if (!/dsh-auth-/.test(cookie)) {
+      res.writeHead(401, { 'content-type': 'text/plain' });
+      res.end('dsh web authentication required; reopen the URL printed by dsh web.');
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+    res.end(`<!doctype html><title>DSH</title><div id="root">${req.headers.host}</div>`);
+  });
+  await new Promise((resolve) => mock.listen(desktopPort, '127.0.0.1', resolve));
+  const settings = createSettings(home);
+  settings.setLanAuthEnabled(false);
+  let currentPort = desktopPort;
+  const service = createDshLinkService({
+    home, port, dshPort: 13080, settings, sessionKey: randomSessionKey(), host: '127.0.0.1', log: () => {},
+    desktop: true,
+    desktopResolver: async () => ({ port: currentPort, authority: `127.0.0.1:${currentPort}`, secret }),
+  });
+  await service.start();
+  try {
+    const status = await service.rpcHandler(LINK_ENDPOINTS.status);
+    assert.equal(status.value.dshMode, 'desktop');
+    assert.equal(status.value.dshPort, desktopPort);
+    assert.equal(status.value.desktopReady, true);
+
+    const authed = await rawRequest(port, '/');
+    assert.equal(authed.status, 200);
+    assert.match(authed.text(), /127\.0\.0\.1:13210/);
+    assert.match(authed.text(), /dsh-link-compat/);
+
+    const upstream = await rawRequest(port, '/dsh-link/upstream');
+    assert.equal(upstream.status, 200);
+    assert.equal(JSON.parse(upstream.text()).mode, 'desktop');
+
+    // 模拟桌面 DSH 重启换了端口：下一次请求应跟随新端口。
+    const movedPort = desktopPort + 1;
+    const moved = createServer((req, res) => {
+      const cookie = String(req.headers.cookie || '');
+      if (!/dsh-auth-/.test(cookie)) {
+        res.writeHead(401); res.end('dsh web authentication required'); return;
+      }
+      res.writeHead(200, { 'content-type': 'text/html' });
+      res.end('<!doctype html><title>DSH</title><div id="root">moved</div>');
+    });
+    await new Promise((resolve) => moved.listen(movedPort, '127.0.0.1', resolve));
+    try {
+      currentPort = movedPort;
+      await service.refreshDesktop();
+      const followed = await rawRequest(port, '/');
+      assert.equal(followed.status, 200);
+      assert.match(followed.text(), /moved/);
+    } finally {
+      moved.close();
+    }
+  } finally {
+    await service.dispose();
+    mock.close();
     rmSync(home, { recursive: true, force: true });
   }
 });

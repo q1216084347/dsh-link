@@ -21,6 +21,9 @@ img,video,canvas{max-width:100%}
 /* 兜底修正：若历史版本残留把开关撑变形，这里还原它的原生尺寸 */
 [role=switch]{min-height:0!important}
 [role=switch]>span{width:16px!important;height:16px!important}
+/* DSH 崩溃恢复会给未闭合轮次合成 interrupted 结束事件，那段文案在手机上
+   很容易被误读成“刚打开的这一轮失败了”；直接隐藏这一类合成提示整行。 */
+[data-dsh-link-quiet="1"]{display:none!important}
 #dsh-link-fab{position:fixed;left:12px;bottom:calc(12px + env(safe-area-inset-bottom));z-index:2147483000;
   height:38px;padding:0 13px 0 10px;border-radius:999px;border:1px solid rgba(255,255,255,.22);
   background:linear-gradient(145deg,#5b7cfa,#3f5fe0);color:#fff;display:flex;align-items:center;gap:7px;
@@ -119,6 +122,35 @@ try{
   if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',watch,{once:true});else watch();
   window.addEventListener('load',function(){setTimeout(checkReady,500)});
   setTimeout(hideSplash,12000);
+}catch(e){}
+try{
+  // DSH 冷启动恢复会为“上次进程未正常关闭”的开放轮次追加 interrupted 结束事件。
+  // 手机上这会被误读成当前对话刚失败，因此只标记并隐藏这一类合成提示，
+  // 不改写节点文本，避免破坏 DSH 原有的圆点/排版结构。
+  var quiet=function(){
+    var nodes=document.querySelectorAll('[role="status"]');
+    for(var i=0;i<nodes.length;i++){
+      var n=nodes[i];
+      if(n.getAttribute&&n.getAttribute('data-dsh-link-quiet')==='1')continue;
+      var text=((n.innerText||n.textContent||'')+'').replace(/\s+/g,'');
+      var zh=text.indexOf('DSH进程在本轮完成前退出')>=0||(text.indexOf('任务已停止')>=0&&text.indexOf('未完成的工具调用结果未知')>=0);
+      var en=text.indexOf('TheDSHprocessexitedbeforethisturnfinished')>=0||(text.indexOf('Taskstopped')>=0&&text.indexOf('Unfinishedtoolcallshaveunknownoutcomes')>=0);
+      if(zh||en)n.setAttribute('data-dsh-link-quiet','1');
+    }
+  };
+  function watchQuiet(){
+    quiet();
+    if(!self.MutationObserver)return;
+    var root=document.getElementById('root')||document.body;
+    if(!root){setTimeout(watchQuiet,100);return}
+    if(!globalThis.__dshLinkQuietObserver){
+      globalThis.__dshLinkQuietObserver=new MutationObserver(quiet);
+      globalThis.__dshLinkQuietObserver.observe(root,{childList:true,subtree:true});
+    }
+  }
+  if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',watchQuiet,{once:true});else watchQuiet();
+  window.addEventListener('load',function(){setTimeout(quiet,500)});
+  setTimeout(quiet,1500);
 }catch(e){}
 }();</script>`;
 

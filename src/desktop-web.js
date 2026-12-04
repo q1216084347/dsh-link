@@ -1,0 +1,137 @@
+// 桌面 DSH 直连：让手机代理到「桌面进程自身」的 Web 服务，而不是另起一个 web profile。
+// 这样会话事件跑在同一个进程内，正在进行中的对话也能实时跟随。
+//
+// DSH 的浏览器会话认证见 @deepseek-ai/dsh-client-connection 的 browser-auth.ts：
+// 启动 token 只在进程内存里，但签名 secret 持久存在 $DSH_HOME/.credentials.yaml，
+// 同一个 home 下的 desktop / web 进程共用它。用它签发 authority 绑定的 v1 cookie
+// 即可通过桌面 Web 的认证，无需拿到只在进程启动时打印一次的 token。
+
+import { createHash, createHmac } from 'node:crypto';
+import { readFile, readdir } from 'node:fs/promises';
+import { execFile } from 'node:child_process';
+import { join } from 'node:path';
+
+const CREDENTIAL_SECTION = /^\s*client-connection\/browser-session:\s*$/;
+const SECRET_LINE = /^\s*secret:\s*(\S+)\s*$/;
+const AUTH_HINT = /dsh web authentication required/i;
+
+function base64url(value) {
+  return Buffer.from(value).toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+function decodeBase64url(value) {
+  if (!/^[A-Za-z0-9_-]+$/.test(value)) return null;
+  const pad = '='.repeat((4 - (value.length % 4)) % 4);
+  try { return Buffer.from(value.replace(/-/g, '+').replace(/_/g, '/') + pad, 'base64'); } catch { return null; }
+}
+
+/** 读取 DSH home 中持久化的浏览器会话签名密钥。 */
+export async function readBrowserSecret(home) {
+  const text = await readFile(join(home, '.credentials.yaml'), 'utf8');
+  const lines = text.split(/\r?\n/);
+  for (let i = 0; i < lines.length; i += 1) {
+    if (!CREDENTIAL_SECTION.test(lines[i])) continue;
+    for (let j = i + 1; j < Math.min(i + 12, lines.length); j += 1) {
+      const match = lines[j].match(SECRET_LINE);
+      if (!match) continue;
+      const secret = decodeBase64url(match[1]);
+      if (secret && secret.length === 32) return secret;
+      return null;
+    }
+  }
+  return null;
+}
+
+/** 签发一个绑定 authority 的 DSH Web v1 会话 cookie。 */
+export function signDesktopCookie(secret, authority, { ttlMs = 24 * 60 * 60 * 1000, now = Date.now() } = {}) {
+  if (!secret || !authority) return '';
+  const issuedAt = now;
+  const expiresAt = now + ttlMs;
+  const body = base64url(JSON.stringify({ version: 1, authority, issuedAt, expiresAt }));
+  const signature = base64url(createHmac('sha256', secret).update(body).digest());
+  const name = 'dsh-auth-' + base64url(createHash('sha256').update(authority).digest());
+  return `${name}=v1.${body}.${signature}`;
+}
+
+function listeningLoopbackPorts() {
+  return new Promise((resolve) => {
+    const done = (ports) => resolve([...new Set(ports)].sort((a, b) => a - b));
+    if (process.platform === 'win32') {
+      execFile('netstat', ['-ano', '-p', 'TCP'], {
+        windowsHide: true, timeout: 6000, encoding: 'utf8', maxBuffer: 4 * 1024 * 1024,
+      }, (err, stdout) => {
+        if (err || !stdout) return done([]);
+        const ports = [];
+        for (const line of stdout.split(/\r?\n/)) {
+          const match = line.match(/^\s*TCP\s+(?:127\.0\.0\.1|\[::1\]):(\d+)\s+\S+\s+LISTENING\s+/i);
+          if (match) ports.push(Number(match[1]));
+        }
+        done(ports);
+      });
+      return;
+    }
+    // 非 Windows：优先 ss，其次直接窥探常见高位端口段。
+    execFile('ss', ['-ltnH'], { timeout: 6000, encoding: 'utf8', maxBuffer: 4 * 1024 * 1024 }, (err, stdout) => {
+      if (err || !stdout) return done([]);
+      const ports = [];
+      for (const line of stdout.split(/\r?\n/)) {
+        const match = line.match(/(?:127\.0\.0\.1|\[::1\]):(\d+)\s/);
+        if (match) ports.push(Number(match[1]));
+      }
+      done(ports);
+    });
+  });
+}
+
+async function probePort(port, secret, { timeoutMs = 1200 } = {}) {
+  const authority = `127.0.0.1:${port}`;
+  try {
+    const bare = await fetch(`http://${authority}/`, {
+      headers: { host: authority }, redirect: 'manual', signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (bare.status !== 401) return null;
+    const body = await bare.text();
+    if (!AUTH_HINT.test(body)) return null;
+    if (!secret) return { port, authority, verified: false };
+    const cookie = signDesktopCookie(secret, authority);
+    const authed = await fetch(`http://${authority}/`, {
+      headers: { host: authority, cookie }, redirect: 'manual', signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (authed.status !== 200) return null;
+    const html = await authed.text();
+    if (!/<div[^>]+id=["']root["']/.test(html)) return null;
+    return { port, authority, verified: true };
+  } catch { return null; }
+}
+
+/**
+ * 发现桌面 DSH 的 Web 端口。桌面进程每次启动会随机选端口，
+ * 因此按「本机监听端口 + DSH Web 认证特征」识别，而不是写死端口。
+ */
+export async function discoverDesktopWeb({ home, secret, excludePorts = [], log = () => {} } = {}) {
+  const key = secret || (home ? await readBrowserSecret(home).catch(() => null) : null);
+  if (!key) { log('dsh-link: 未找到 DSH 浏览器会话密钥'); return null; }
+  const candidates = (await listeningLoopbackPorts()).filter((p) => !excludePorts.includes(p));
+  // 桌面 DSH 通常是较高端口，先试高位以提高命中速度；并发限制避免瞬时打开太多连接。
+  const ordered = [...candidates].sort((a, b) => b - a);
+  for (let i = 0; i < ordered.length; i += 12) {
+    const batch = ordered.slice(i, i + 12);
+    const results = await Promise.all(batch.map((p) => probePort(p, key)));
+    const hit = results.find((r) => r && r.verified);
+    if (hit) { log(`dsh-link: 已发现桌面 DSH Web :${hit.port}`); return { ...hit, secret: key }; }
+  }
+  log('dsh-link: 未发现可用的桌面 DSH Web');
+  return null;
+}
+
+/** 校验当前端口是否仍是桌面 DSH Web；用于后台自动跟随端口变化。 */
+export async function verifyDesktopWeb(port, secret, { timeoutMs = 1000 } = {}) {
+  if (!port || !secret) return false;
+  return !!(await probePort(port, secret, { timeoutMs }));
+}
+
+/** 列出候选 home 下可发现的资源，仅用于诊断（不输出密钥）。 */
+export async function describeDesktopAuth(home) {
+  const secret = await readBrowserSecret(home).catch(() => null);
+  return { secretAvailable: !!secret };
+}

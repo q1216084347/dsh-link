@@ -24,6 +24,7 @@ export async function runCli(argv = process.argv.slice(2)) {
     dshPort: args['dsh-port'] ? Number(args['dsh-port']) : 3080,
     host: args.host || '0.0.0.0',
     launchToken: () => String(args.token || ''),
+    desktop: !!args.desktop,
     log: (msg) => console.log(`[dsh-link] ${msg}`),
   });
 
@@ -41,6 +42,8 @@ export async function runCli(argv = process.argv.slice(2)) {
   const s = await service.status();
   console.log('');
   console.log('DSH Link 已启动');
+  console.log(`  同步模式: ${s.dshMode === 'desktop' ? '桌面 DSH 直连（实时跟随进行中的对话）' : 'web profile 代理'}`);
+  console.log(`  上游端口: ${s.dshPort}${s.dshMode === 'desktop' && !s.desktopReady ? '（尚未发现桌面进程，等待重试）' : ''}`);
   console.log(`  网关地址: http://127.0.0.1:${s.proxyPort}`);
   console.log(`  控制台:   http://127.0.0.1:${s.proxyPort}/dsh-link/admin`);
   console.log(`  局域网:   ${s.lanUrl || '未检测到'}`);

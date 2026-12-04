@@ -5,6 +5,7 @@ import { createSettings, dshHome, lanAddresses, randomSessionKey, classifyHost, 
 import { createGatewayProxy } from './proxy.js';
 import { createTunnelManager } from './tunnel.js';
 import { qrDataUrl } from './qr.js';
+import { discoverDesktopWeb, readBrowserSecret, signDesktopCookie, verifyDesktopWeb } from './desktop-web.js';
 
 export const LINK_RPC_CHANNEL = '/dsh-link';
 export const LINK_ENDPOINTS = Object.freeze({
@@ -58,9 +59,55 @@ export function createDshLinkService({
   settings: givenSettings = null,
   injection,
   mobileDir,
+  desktop = false,
+  desktopResolver = null,
 } = {}) {
   const settings = givenSettings || createSettings(home);
   const listenPort = port || settings.proxyPort;
+
+  // 桌面直连：手机 -> 网关 -> 桌面 Desktop 进程自身的 Web 服务。
+  // 端口随桌面进程启动而变，这里维护一个可自动重发现的上游解析器。
+  let desktopWeb = null;       // { port, authority, secret }
+  let desktopTimer = null;
+  let desktopReady = false;
+  const fallbackPort = dshPort;
+
+  function activeDshPort() { return desktopWeb?.port || fallbackPort; }
+
+  async function resolveDesktopWeb() {
+    if (!desktop) return false;
+    if (desktopResolver) {
+      const injected = await desktopResolver();
+      if (!injected) { desktopReady = false; return false; }
+      desktopWeb = { port: injected.port, authority: injected.authority || `127.0.0.1:${injected.port}`, secret: injected.secret };
+      desktopReady = true;
+      return true;
+    }
+    const secret = desktopWeb?.secret || await readBrowserSecret(home).catch(() => null);
+    if (!secret) { log('dsh-link: 桌面直连缺少浏览器会话密钥'); return false; }
+    // 现有端口仍有效时直接复用，避免每次请求都扫端口。
+    if (desktopWeb?.port && await verifyDesktopWeb(desktopWeb.port, secret)) {
+      desktopReady = true;
+      return true;
+    }
+    const found = await discoverDesktopWeb({ home, secret, excludePorts: [listenPort], log });
+    if (found && found.verified && found.secret) {
+      desktopWeb = { port: found.port, authority: found.authority, secret: found.secret };
+      desktopReady = true;
+      log(`dsh-link: 桌面直连已就绪 :${found.port}（与桌面界面同进程，实时同步）`);
+      return true;
+    }
+    desktopReady = false;
+    return false;
+  }
+
+  function watchDesktopWeb() {
+    if (!desktop || desktopTimer) return;
+    desktopTimer = setInterval(() => {
+      void resolveDesktopWeb().catch((err) => log(`dsh-link: 重发现桌面 Web 失败 ${err?.message || err}`));
+    }, 20_000);
+    desktopTimer.unref?.();
+  }
   const tunnel = createTunnelManager({
     port: listenPort,
     settings,
@@ -94,13 +141,14 @@ export function createDshLinkService({
     },
     '/dsh-link/upstream': (req, res) => {
       void (async () => {
-        const reachable = await probeUpstream(dshPort);
+        const port = activeDshPort();
+        const reachable = await probeUpstream(port);
         res.writeHead(200, {
           'content-type': 'application/json; charset=utf-8',
           'cache-control': 'no-store',
           'access-control-allow-origin': '*',
         });
-        res.end(JSON.stringify({ ok: reachable, dshPort }));
+        res.end(JSON.stringify({ ok: reachable, dshPort: port, mode: desktop ? 'desktop' : 'web' }));
       })();
     },
     '/dsh-link/status': (req, res, ctx) => {
@@ -176,12 +224,15 @@ export function createDshLinkService({
     const t = tunnel.status();
     // 关闭已发起后不再展示旧公网地址，避免二维码/链接指向即将消失的入口。
     const publicUrl = t.url && t.phase !== 'stopping' ? `${t.url.replace(/\/$/, '')}/` : null;
-    const dshWebReachable = await probeUpstream(dshPort);
+    const currentPort = activeDshPort();
+    const dshWebReachable = desktop ? desktopReady : await probeUpstream(currentPort);
     const s = {
       service: 'dsh-link',
       proxyRunning: !!proxy,
       proxyPort: listenPort,
-      dshPort,
+      dshPort: desktop ? (desktopWeb?.port || null) : currentPort,
+      dshMode: desktop ? 'desktop' : 'web',
+      desktopReady,
       dshWebReachable,
       lanEnabled: settings.lanEnabled,
       lanAuthEnabled: settings.lanAuthEnabled,
@@ -247,26 +298,34 @@ export function createDshLinkService({
 
   async function start() {
     startedAt = Date.now();
+    if (desktop) await resolveDesktopWeb();
     proxy = createGatewayProxy({
       port: listenPort,
       host,
-      upstream: { host: '127.0.0.1', port: dshPort },
+      upstream: { host: '127.0.0.1', port: activeDshPort() },
+      resolveUpstream: desktop ? () => ({ host: '127.0.0.1', port: activeDshPort() }) : null,
+      onUpstreamError: desktop ? () => { void resolveDesktopWeb().catch(() => {}); } : () => {},
       settings,
       sessionKey,
       launchToken,
+      upstreamCookie: desktop
+        ? (authority) => signDesktopCookie(desktopWeb?.secret, authority)
+        : () => '',
       log,
       injection,
       mobileDir,
       routes: proxyRoutes,
     });
+    watchDesktopWeb();
     const info = await proxy.listen();
-    log(`dsh-link: gateway ready on :${info.port} -> dsh web :${dshPort}`);
+    log(`dsh-link: gateway ready on :${info.port} -> dsh ${desktop ? 'desktop' : 'web'} :${activeDshPort()}`);
     void tunnel.restore().catch((err) => log(`dsh-link: tunnel restore failed ${err?.message || err}`));
     return { port: info.port };
   }
 
   async function dispose() {
     await tunnel.dispose();
+    if (desktopTimer) { clearInterval(desktopTimer); desktopTimer = null; }
     if (proxy) {
       // 强制释放残留的 WebSocket/keep-alive 连接，避免关闭时长时间等待。
       proxy.server.closeAllConnections?.();
@@ -275,7 +334,11 @@ export function createDshLinkService({
     proxy = null;
   }
 
-  return { start, dispose, status, rpcHandler, tunnel, settings, sessionKey, get proxyRunning() { return !!proxy; } };
+  return {
+    start, dispose, status, rpcHandler, tunnel, settings, sessionKey,
+    refreshDesktop: () => resolveDesktopWeb(),
+    get proxyRunning() { return !!proxy; },
+  };
 }
 
 function adminHtml(s) {
@@ -388,8 +451,10 @@ function adminHtml(s) {
   <div class="actions two"><button class="ghost" onclick='location.reload()'>${ico.refresh}刷新状态</button>
   <button class="danger" onclick='${ask('这会清空设置并轮换密码，确定继续？', 'link.reset', { confirm: true })}'>${ico.reset}恢复默认</button></div></div>
   <div class="card"><h2><span>↻</span>数据是怎么同步的</h2>
-  <p class="note">手机端不是会话副本，而是直接打开电脑上的 DSH Web：请求与 WebSocket 都实时转发，所以会话列表、消息、流式输出和工具审批与桌面是同一份数据。</p>
-  <ol class="steps"><li>电脑需保持开机，并运行 DSH Web（默认 127.0.0.1:${s.dshPort}）。</li><li>电脑关机或 DSH 退出时，手机无法访问会话，不会保留离线副本。</li><li>桌面本地界面状态（展开的面板、草稿等由浏览器本地保存的部分）不会跨设备同步。</li></ol>
+  <p class="note">${s.dshMode === 'desktop'
+    ? '手机端直连电脑桌面 DSH 进程自身的 Web 服务：会话与桌面界面在同一进程内，请求与 WebSocket 实时转发，正在进行的对话也会实时跟随。'
+    : '手机端不是会话副本，而是直接打开电脑上的 DSH Web：请求与 WebSocket 都实时转发，所以会话列表、消息、流式输出和工具审批与桌面是同一份数据。'}</p>
+  <ol class="steps"><li>电脑需保持开机，并运行桌面 DSH${s.dshPort ? `（当前 Web 端口 127.0.0.1:${s.dshPort}）` : '（尚未发现，网关会自动重试）'}。</li><li>电脑关机或 DSH 退出时，手机无法访问会话，不会保留离线副本。</li><li>桌面本地界面状态（展开的面板、草稿等由浏览器本地保存的部分）不会跨设备同步。</li></ol>
   <div class="actions"><a class="url" style="margin:0" href="/app/">打开手机首页</a></div></div>
   </div></div>
   <script>

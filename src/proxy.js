@@ -102,10 +102,12 @@ function attachHeartbeat(socket, { intervalMs = 30_000, missLimit = 8 } = {}) {
  * 创建网关代理。
  * @param {object} opts
  * @param {number} opts.port 网关监听端口
- * @param {{host:string,port:number}} opts.upstream dsh web 上游
+ * @param {{host:string,port:number}|() => {host:string,port:number}} opts.upstream dsh web 上游（支持动态解析）
  * @param {object} opts.settings createSettings() 返回值
  * @param {string} opts.sessionKey 进程级会话密钥
  * @param {() => string} opts.launchToken 从 DSH connection 服务取一次性启动 token
+ * @param {(authority:string)=>string} opts.upstreamCookie 桌面直连时签发的 dsh-auth cookie
+ * @param {() => {host:string,port:number}} opts.resolveUpstream 每次请求解析最新上游（桌面端口变化时用）
  * @param {string} opts.mobileDir PWA 静态目录
  * @param {(msg:string)=>void} opts.log 日志
  */
@@ -116,6 +118,9 @@ export function createGatewayProxy({
   settings,
   sessionKey,
   launchToken = () => '',
+  upstreamCookie = () => '',
+  resolveUpstream = null,
+  onUpstreamError = () => {},
   mobileDir = fileURLToPath(new URL('../mobile/', import.meta.url)),
   log = () => {},
   injection = MOBILE_INJECTION,
@@ -128,6 +133,16 @@ export function createGatewayProxy({
   const sockets = new Set();
   const upstreamSockets = new Set();
 
+  function currentUpstream() {
+    try {
+      if (resolveUpstream) {
+        const resolved = resolveUpstream();
+        if (resolved && resolved.port) return resolved;
+      }
+    } catch { /* 回退到创建时的上游 */ }
+    return typeof upstream === 'function' ? upstream() : upstream;
+  }
+
   function upstreamHeaders(req, authority) {
     const headers = { ...req.headers };
     headers.host = authority;
@@ -135,6 +150,18 @@ export function createGatewayProxy({
     headers.referer = `http://${authority}/`;
     headers['sec-fetch-site'] = 'same-origin';
     headers['accept-encoding'] = 'identity';
+    // 桌面直连：手机侧没有 DSH 的 dsh-auth cookie，用本地持久密钥签一个，
+    // 绑定改写后的 loopback authority。web profile 模式仍用一次性 launch token。
+    try {
+      const desktopCookie = upstreamCookie(authority);
+      if (desktopCookie) {
+        const kept = String(headers.cookie || '').split(';')
+          .map((x) => x.trim())
+          .filter((x) => x && !/^dsh-auth-/i.test(x));
+        kept.push(desktopCookie);
+        headers.cookie = kept.join('; ');
+      }
+    } catch { /* 签名失败时不注入，保持原行为 */ }
     delete headers['cf-connecting-ip'];
     delete headers['x-forwarded-for'];
     delete headers['x-forwarded-host'];
@@ -322,8 +349,9 @@ export function createGatewayProxy({
           };
         }
 
-        // 构造发往 dsh web 的请求。
-        const authority = `${upstream.host}:${upstream.port}`;
+        // 构造发往 dsh web 的请求。桌面进程重启换端口时，这里每次取最新上游。
+        const activeUpstream = currentUpstream();
+        const authority = `${activeUpstream.host}:${activeUpstream.port}`;
         let upstreamPath = stripDesktopMarkers(rawUrl);
         if (pathname === '/' && new URL(rawUrl, 'http://x').searchParams.has('dsh-link-auth')) {
           upstreamPath = withLaunchToken(upstreamPath, 'GET', req.headers.cookie, launchToken());
@@ -332,8 +360,8 @@ export function createGatewayProxy({
         }
 
         const proxyReq = httpRequest({
-          hostname: upstream.host,
-          port: upstream.port,
+          hostname: activeUpstream.host,
+          port: activeUpstream.port,
           method: req.method,
           path: upstreamPath,
           headers: upstreamHeaders(req, authority),
@@ -363,14 +391,16 @@ export function createGatewayProxy({
           });
           proxyRes.on('error', () => res.end());
         });
-        proxyReq.on('error', (err) => {
-          log(`dsh-link: upstream error ${err?.message || err}`);
-          if (!res.headersSent) {
+    proxyReq.on('error', (err) => {
+      log(`dsh-link: upstream error ${err?.message || err}`);
+      // 桌面进程可能刚重启换了端口：连接失败时立即触发一次重发现。
+      if (resolveUpstream) onUpstreamError();
+      if (!res.headersSent) {
             res.writeHead(502, {
               'content-type': 'text/html; charset=utf-8',
               'cache-control': 'no-store',
             });
-            res.end(upstreamErrorHtml(upstream.port));
+            res.end(upstreamErrorHtml(activeUpstream.port));
           }
         });
         req.pipe(proxyReq);
@@ -405,14 +435,15 @@ export function createGatewayProxy({
         clientSocket.destroy();
         return;
       }
-      const authority = `${upstream.host}:${upstream.port}`;
+      const activeUpstream = currentUpstream();
+      const authority = `${activeUpstream.host}:${activeUpstream.port}`;
       const path = withLaunchToken(stripDesktopMarkers(req.url || '/'), 'GET', req.headers.cookie, launchToken());
       const headers = upstreamHeaders(req, authority);
       // WS 握手不能带 identity 压缩声明；保留协议相关头。
       delete headers['accept-encoding'];
       headers.upgrade = 'websocket';
       headers.connection = 'Upgrade';
-      const upReq = httpRequest({ hostname: upstream.host, port: upstream.port, method: 'GET', path, headers });
+      const upReq = httpRequest({ hostname: activeUpstream.host, port: activeUpstream.port, method: 'GET', path, headers });
       upReq.on('upgrade', (upRes, upSocket, upHead) => {
         upstreamSockets.add(upSocket);
         upSocket.on('close', () => upstreamSockets.delete(upSocket));
