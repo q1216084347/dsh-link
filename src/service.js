@@ -1,7 +1,7 @@
 // 网关服务编排：代理 + 隧道 + 状态/控制接口 + 二维码。
 
 import { createConnection } from 'node:net';
-import { createSettings, dshHome, lanAddresses, randomSessionKey, classifyHost, policyHost, checkAccess, loginPageHtml } from './core.js';
+import { createSettings, dshHome, lanAddresses, randomSessionKey, classifyHost, policyHost, checkAccess, checkPin, corsHeaders, hostName, loginPageHtml } from './core.js';
 import { createGatewayProxy } from './proxy.js';
 import { createTunnelManager } from './tunnel.js';
 import { qrDataUrl } from './qr.js';
@@ -13,8 +13,6 @@ export const LINK_ENDPOINTS = Object.freeze({
   tunnelStart: 'tunnel.start',
   tunnelStop: 'tunnel.stop',
   tunnelSetConfig: 'tunnel.setConfig',
-  refreshLanPin: 'pin.lanRefresh',
-  setPin: 'pin.set',
   lanSetEnabled: 'lan.setEnabled',
   lanAuthSetEnabled: 'lanAuth.setEnabled',
   reset: 'link.reset',
@@ -61,6 +59,10 @@ export function createDshLinkService({
   mobileDir,
   desktop = false,
   desktopResolver = null,
+  rateLimit = {},
+  rotateOnStart = true,
+  securityAutoStop = true,
+  attackCooldownMs = 60_000,
 } = {}) {
   const settings = givenSettings || createSettings(home);
   const listenPort = port || settings.proxyPort;
@@ -113,14 +115,67 @@ export function createDshLinkService({
     settings,
     log,
     onReady: (mode, url) => {
-      let pin = settings.getPublicPin();
-      if (mode === 'quick') pin = settings.rotatePublicPin();
-      log(`dsh-link: public access ready (${mode}) ${url || ''} pin=${pin}`);
+      // 自动轮换，但日志绝不写完整密码；控制台是唯一展示明文的地方。
+      if (mode === 'quick') settings.rotatePublicPin();
+      log(`dsh-link: public access ready (${mode}) ${url || ''} (PIN auto-rotated)`);
     },
   });
 
   let proxy = null;
   let startedAt = null;
+  let publicIsolating = false;
+  let cooldownTimer = null;
+  let disposed = false;
+
+  // 公网只认当前隧道域名或已配置的命名域名，避免任意 Host 头把公网策略引到自身。
+  function publicHostAllowed(rawHost) {
+    const host = hostName(rawHost);
+    if (!host) return false;
+    try {
+      const active = tunnel.status().url;
+      if (active && new URL(active).hostname === host) return true;
+    } catch { /* ignore */ }
+    return settings.tunnelMode === 'named' && settings.tunnelHostname === host;
+  }
+
+  /**
+   * 爆破防护按入口隔离：
+   * - 公网爆破只关闭公网隧道、立即轮换公网密码，冷却后自动恢复；本机/局域网管理面保持在线。
+   * - 局域网爆破只封禁来源 IP（限速器已完成），网关与公网都不受影响。
+   * 这样攻击者拿不到 Kill Switch，也仍会被挡在门外。
+   */
+  async function isolatePublicEntry(detail = {}) {
+    if (publicIsolating || disposed) return;
+    publicIsolating = true;
+    settings.setSecurityLock({
+      reason: detail.reason || '公网入口检测到连续认证失败',
+      count: detail.count || 0,
+      scope: 'public',
+    });
+    log(`dsh-link: 公网入口疑似爆破，已隔离公网并轮换密码（来源 ${detail.ip || '-'}）`);
+    try { await tunnel.stop({ wait: false, delayMs: 900 }); } catch { /* 隧道可能未启动 */ }
+    settings.rotatePublicPin();
+    if (cooldownTimer) clearTimeout(cooldownTimer);
+    cooldownTimer = setTimeout(async () => {
+      cooldownTimer = null;
+      try {
+        await tunnel.start({ wait: false });
+        settings.rotatePublicPin();
+        settings.clearSecurityLock();
+        log('dsh-link: 公网入口已自动恢复，密码再次轮换');
+      } catch (err) {
+        log(`dsh-link: 公网恢复失败 ${err?.message || err}`);
+      } finally {
+        publicIsolating = false;
+      }
+    }, Math.max(5_000, Number(attackCooldownMs) || 60_000));
+    cooldownTimer.unref?.();
+  }
+
+  function handleAttack(info = {}) {
+    if (info.kind === 'public') void isolatePublicEntry(info);
+    else log(`dsh-link: 局域网来源 ${info.ip || '-'} 连续认证失败，已按 IP 封禁`);
+  }
 
   // 管理路由必须复用 proxy 层算好的策略 Host。Host 头可伪造，直接用 req.headers.host
   // 会让局域网/公网访问者伪装成 loopback 绕过密码校验。
@@ -130,39 +185,91 @@ export function createDshLinkService({
   }
 
   const proxyRoutes = {
-    '/dsh-link/health': (req, res) => {
-      // 探测结果不含敏感信息；PWA 首页可能管理另一台不同源的电脑，需允许跨源读取。
+    '/dsh-link/health': (req, res, ctx) => {
+      // 探测结果不含敏感信息；只回显已知来源，绝不返回 '*'。
       res.writeHead(200, {
         'content-type': 'application/json; charset=utf-8',
         'cache-control': 'no-store',
-        'access-control-allow-origin': '*',
+        ...corsHeaders(req, { host: ctx?.host || '' }),
       });
       res.end(JSON.stringify({ ok: true, service: 'dsh-link', uptime: startedAt ? Date.now() - startedAt : 0 }));
     },
-    '/dsh-link/upstream': (req, res) => {
+    '/dsh-link/upstream': (req, res, ctx) => {
       void (async () => {
         const port = activeDshPort();
         const reachable = await probeUpstream(port);
         res.writeHead(200, {
           'content-type': 'application/json; charset=utf-8',
           'cache-control': 'no-store',
-          'access-control-allow-origin': '*',
+          ...corsHeaders(req, { host: ctx?.host || '' }),
         });
-        res.end(JSON.stringify({ ok: reachable, dshPort: port, mode: desktop ? 'desktop' : 'web' }));
+        // 探测接口只回答是否可达，不泄露上游端口与同步模式。
+        res.end(JSON.stringify({ ok: reachable }));
+      })();
+    },
+    // 配对时预校验密码：不种 cookie、不放行代理，只回答密码是否正确。
+    '/dsh-link/verify': (req, res, ctx) => {
+      void (async () => {
+        const { host, kind, limiter, ip } = ctx || {};
+        const cors = corsHeaders(req, { host: host || '', sensitive: true });
+        const json = (status, body, extra = {}) => {
+          res.writeHead(status, {
+            'content-type': 'application/json; charset=utf-8',
+            'cache-control': 'no-store',
+            ...cors,
+            ...extra,
+          });
+          res.end(JSON.stringify(body));
+        };
+        if (req.method === 'OPTIONS') {
+          json(204, {}, {
+            'access-control-allow-methods': 'POST, OPTIONS',
+            'access-control-allow-headers': 'content-type',
+          });
+          return;
+        }
+        if (req.method !== 'POST') { json(405, { error: 'method-not-allowed' }); return; }
+        const guard = limiter?.status(ip) || { locked: false, retryAfter: 0 };
+        if (guard.locked) {
+          json(429, { error: 'locked', retryAfter: guard.retryAfter }, { 'retry-after': String(guard.retryAfter) });
+          return;
+        }
+        let body = '';
+        for await (const chunk of req) {
+          body += chunk;
+          if (body.length > 1024) { req.destroy(); return; }
+        }
+        const final = limiter?.status(ip) || guard;
+        if (final.locked) {
+          json(429, { error: 'locked', retryAfter: final.retryAfter }, { 'retry-after': String(final.retryAfter) });
+          return;
+        }
+        let submitted = '';
+        try { submitted = new URLSearchParams(body).get('token') || ''; } catch { /* ignore */ }
+        if (checkPin(submitted, { host, settings })) {
+          limiter?.clear(ip);
+          json(200, { ok: true });
+        } else {
+          // 必须带上真实入口：公网配对失败要计入公网攻击阈值，否则公网爆破
+          // 只会落到 LAN 桶，无法触发隔离与密码轮换。
+          limiter?.record(ip, kind || 'lan');
+          log(`dsh-link: bad verify PIN from ${ip}`);
+          json(401, { ok: false, error: 'invalid-pin' });
+        }
       })();
     },
     '/dsh-link/status': (req, res, ctx) => {
       void (async () => {
         try {
           const { host, kind } = routeContext(req, ctx);
-          const access = checkAccess(req, { host, sessionKey, settings });
+          const access = checkAccess(req, { host, sessionKey, settings, requireAuth: true });
           if (kind !== 'loopback' && !access.ok) {
             res.writeHead(401, { 'content-type': 'application/json; charset=utf-8' });
             res.end('{"error":"unauthorized"}');
             return;
           }
           res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
-          res.end(JSON.stringify(await status()));
+          res.end(JSON.stringify(await status(true, sensitiveFor(kind), lanLocalFor(kind))));
         } catch (err) {
           res.writeHead(500, { 'content-type': 'application/json; charset=utf-8' });
           res.end(JSON.stringify({ error: err?.message || String(err) }));
@@ -173,7 +280,7 @@ export function createDshLinkService({
       void (async () => {
         try {
           const { host, kind } = routeContext(req, ctx);
-          const access = checkAccess(req, { host, sessionKey, settings });
+          const access = checkAccess(req, { host, sessionKey, settings, requireAuth: true });
           if (kind !== 'loopback' && !access.ok) {
             res.writeHead(401, { 'content-type': 'application/json; charset=utf-8' });
             res.end('{"error":"unauthorized"}');
@@ -185,7 +292,9 @@ export function createDshLinkService({
             if (body.length > 64 * 1024) { res.writeHead(413); res.end(); return; }
           }
           const parsed = JSON.parse(body || '{}');
-          const result = await rpcHandler(parsed.method, parsed.payload || {});
+          const result = await rpcHandler(parsed.method, parsed.payload || {}, {
+            host, kind, sensitive: sensitiveFor(kind), lanLocal: lanLocalFor(kind),
+          });
           res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
           res.end(JSON.stringify({ rpcId: parsed.rpcId || null, result }));
         } catch (err) {
@@ -197,16 +306,18 @@ export function createDshLinkService({
     '/dsh-link/admin': (req, res, ctx) => {
       void (async () => {
         const { host, kind } = routeContext(req, ctx);
-        const access = checkAccess(req, { host, sessionKey, settings });
-        // 控制台会显示密码和开关，非本机访问必须先通过密码验证。
+        const access = checkAccess(req, { host, sessionKey, settings, requireAuth: true });
+        // 控制台会显示密码和开关，非本机访问始终必须先通过密码验证，
+        // 即使普通局域网访问已关闭密码验证，也不能让任意 LAN 设备读到公网密码。
         if (kind !== 'loopback' && !access.ok) {
           res.writeHead(401, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
           res.end(loginPageHtml({ isPublic: kind === 'public', next: '/dsh-link/admin' }));
           return;
         }
-        const s = await status(true);
+        const local = lanLocalFor(kind);
+        const s = await status(true, sensitiveFor(kind), local);
         res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
-        res.end(adminHtml(s));
+        res.end(adminHtml(s, sensitiveFor(kind), local));
       })();
     },
   };
@@ -216,7 +327,7 @@ export function createDshLinkService({
     return new URL(`http://${address}:${listenPort}/`).toString();
   }
 
-  async function status(includeQr = true) {
+  async function status(includeQr = true, sensitive = true, lanLocal = true) {
     const lanPin = settings.getLanPin();
     const publicPin = settings.getPublicPin();
     const addresses = lanAddresses().map((x) => x.address);
@@ -248,45 +359,79 @@ export function createDshLinkService({
         tokenSet: !!settings.tunnelToken,
       },
       uptime: startedAt ? Date.now() - startedAt : 0,
+      security: {
+        autoStopEnabled: securityAutoStop,
+        stopping: publicIsolating,
+        lastLock: settings.getLastSecurityLock(),
+      },
     };
+    if (!sensitive) {
+      // LAN 关闭密码验证时，即使管理页已登录也不暴露公网密码、地址与隧道配置。
+      s.lanPin = '';
+      s.publicPin = '';
+      s.lanQr = null;
+      s.publicQr = null;
+      s.publicUrl = null;
+      // tunnel.url 是同一条公网地址的另一个出口，必须一起抹掉；phase/error 保留供轮询。
+      s.tunnel = { ...t, url: null };
+      s.tunnelConfig = { mode: s.tunnelConfig.mode, hostname: '', tokenSet: false };
+    }
+    // 局域网密码属于本机机密：任何网络来源（LAN 或公网）都不返回，
+    // 即使已通过密码登录控制台 / 设置页。只有坐到电脑本机的 loopback 能看到。
+    if (!lanLocal) {
+      s.lanPin = '';
+      s.lanUrl = null;
+      s.lanQr = null;
+    }
     if (includeQr) {
-      s.lanQr = lanUrl ? await qrDataUrl(lanUrl) : null;
-      s.publicQr = publicUrl ? await qrDataUrl(publicUrl) : null;
+      if (sensitive && lanLocal && lanUrl) s.lanQr = await qrDataUrl(lanUrl);
+      if (sensitive && publicUrl) s.publicQr = await qrDataUrl(publicUrl);
     }
     return s;
   }
 
-  async function rpcHandler(endpoint, payload = {}) {
+  function sensitiveFor(kind) {
+    return kind === 'loopback' || kind === 'public' || settings.lanAuthEnabled;
+  }
+
+  /** LAN 密码只对本机（loopback）可见，网络来源一律隐藏。 */
+  function lanLocalFor(kind) {
+    return kind === 'loopback';
+  }
+
+  async function rpcHandler(endpoint, payload = {}, ctx = {}) {
+    const sensitive = ctx.sensitive !== false;
+    // 进程内调用（CLI / 插件本机 RPC）视为本机；网络入口必须显式传入 lanLocal=false。
+    const lanLocal = ctx.lanLocal !== false;
     try {
       switch (endpoint) {
-        case LINK_ENDPOINTS.status: return ok(await status());
+        case LINK_ENDPOINTS.status: return ok(await status(true, sensitive, lanLocal));
         case LINK_ENDPOINTS.tunnelStart: {
           if (payload.disclaimer !== true) return fail('开启公网前请先勾选安全免责声明');
           // 非阻塞启动：控制台立即拿到 downloading/starting 阶段，自行轮询到 running。
           await tunnel.start({ mode: payload.mode, wait: false });
-          return ok(await status());
+          return ok(await status(true, sensitive, lanLocal));
         }
         case LINK_ENDPOINTS.tunnelStop: {
           // 关闭请求可能正从公网隧道进来：先回 stopping，延迟断开子进程，
           // 否则 cloudflared 被杀时响应也一起丢失，页面会误报“关闭失败”。
           const stopped = await tunnel.stop({ wait: false, delayMs: 900 });
-          return ok({ ...(await status()), tunnel: stopped });
+          return ok({ ...(await status(true, sensitive, lanLocal)), tunnel: stopped });
         }
         case LINK_ENDPOINTS.tunnelSetConfig:
           settings.setTunnelConfig(payload);
-          return ok(await status());
-        case LINK_ENDPOINTS.refreshLanPin:
-          return ok({ lanPin: settings.refreshLanPin(), ...(await status()) });
-        case LINK_ENDPOINTS.setPin: {
-          if (payload.which !== 'public' && payload.which !== 'lan') return fail('未知密码类型');
-          return ok({ pin: settings.setPin(payload.which, payload.value), ...(await status()) });
+          return ok(await status(true, sensitive, lanLocal));
+        case LINK_ENDPOINTS.lanSetEnabled: return ok({ lanEnabled: settings.setLanEnabled(payload.on !== false), ...(await status(true, sensitive, lanLocal)) });
+        case LINK_ENDPOINTS.lanAuthSetEnabled: {
+          if (payload.on === false && tunnel.status().phase === 'running') {
+            return fail('请先关闭公网隧道，再关闭局域网密码验证');
+          }
+          return ok({ lanAuthEnabled: settings.setLanAuthEnabled(payload.on !== false), ...(await status(true, sensitive, lanLocal)) });
         }
-        case LINK_ENDPOINTS.lanSetEnabled: return ok({ lanEnabled: settings.setLanEnabled(payload.on !== false), ...(await status()) });
-        case LINK_ENDPOINTS.lanAuthSetEnabled: return ok({ lanAuthEnabled: settings.setLanAuthEnabled(payload.on !== false), ...(await status()) });
         case LINK_ENDPOINTS.reset: {
           if (payload.confirm !== true) return fail('重置需要确认');
           tunnel.stop();
-          return ok({ ...settings.reset(), ...(await status()) });
+          return ok({ ...settings.reset(), ...(await status(true, sensitive, lanLocal)) });
         }
         default: return fail(`Unknown endpoint: ${endpoint}`);
       }
@@ -298,13 +443,26 @@ export function createDshLinkService({
 
   async function start() {
     startedAt = Date.now();
+    publicIsolating = false;
+    disposed = false;
+    if (cooldownTimer) { clearTimeout(cooldownTimer); cooldownTimer = null; }
+    const priorLock = settings.getSecurityLock();
+    if (rotateOnStart) {
+      settings.rotateAllPins();
+      log(priorLock
+        ? `dsh-link: 上次因安全威胁自动停服（${priorLock.reason}），本次启动已重置全部密码`
+        : 'dsh-link: 系统已在启动时自动重置局域网与公网密码');
+    }
+    if (priorLock) settings.clearSecurityLock();
     if (desktop) await resolveDesktopWeb();
+    const userOnAttack = rateLimit.onAttack;
     proxy = createGatewayProxy({
       port: listenPort,
       host,
       upstream: { host: '127.0.0.1', port: activeDshPort() },
       resolveUpstream: desktop ? () => ({ host: '127.0.0.1', port: activeDshPort() }) : null,
       onUpstreamError: desktop ? () => { void resolveDesktopWeb().catch(() => {}); } : () => {},
+      isPublicHostAllowed: publicHostAllowed,
       settings,
       sessionKey,
       launchToken,
@@ -315,6 +473,15 @@ export function createDshLinkService({
       injection,
       mobileDir,
       routes: proxyRoutes,
+      rateLimit: {
+        ...rateLimit,
+        onAttack: (info) => {
+          if (typeof userOnAttack === 'function') userOnAttack(info);
+          if (!securityAutoStop) return;
+          // 给当前请求留出响应时间，避免把登录响应一起掐断。
+          setTimeout(() => handleAttack(info), 400).unref?.();
+        },
+      },
     });
     watchDesktopWeb();
     const info = await proxy.listen();
@@ -324,14 +491,20 @@ export function createDshLinkService({
   }
 
   async function dispose() {
-    await tunnel.dispose();
+    if (disposed) return;
+    disposed = true;
+    if (cooldownTimer) { clearTimeout(cooldownTimer); cooldownTimer = null; }
     if (desktopTimer) { clearInterval(desktopTimer); desktopTimer = null; }
-    if (proxy) {
-      // 强制释放残留的 WebSocket/keep-alive 连接，避免关闭时长时间等待。
-      proxy.server.closeAllConnections?.();
-      await proxy.close();
+    try {
+      if (proxy) {
+        // 强制释放残留的 WebSocket/keep-alive 连接，避免关闭时长时间等待。
+        proxy.server.closeAllConnections?.();
+        await proxy.close();
+      }
+    } finally {
+      proxy = null;
+      try { await tunnel.dispose(); } catch (err) { log(`dsh-link: 隧道清理失败 ${err?.message || err}`); }
     }
-    proxy = null;
   }
 
   return {
@@ -341,7 +514,7 @@ export function createDshLinkService({
   };
 }
 
-function adminHtml(s) {
+function adminHtml(s, sensitive = true, lanLocal = true) {
   const I = (d) => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">${d}</svg>`;
   const ico = {
     copy: I('<rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h10"/>'),
@@ -349,7 +522,6 @@ function adminHtml(s) {
     power: I('<path d="M12 3v9"/><path d="M6.3 6.3a8 8 0 1 0 11.4 0"/>'),
     lock: I('<rect x="4" y="10" width="16" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3"/>'),
     globe: I('<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a15 15 0 0 1 0 18M12 3a15 15 0 0 0 0 18"/>'),
-    save: I('<path d="M5 4h12l3 3v13H4V4z"/><path d="M8 4v6h8V4M8 20v-6h8v6"/>'),
     reset: I('<path d="M3 12a9 9 0 1 0 3-6.7"/><path d="M3 4v5h5"/>'),
   };
   const qr = (src, alt) => src
@@ -389,7 +561,7 @@ function adminHtml(s) {
   .card h2 span{width:28px;height:28px;border-radius:9px;background:#eef2ff;color:var(--brand);display:flex;align-items:center;justify-content:center;font-size:14px}
   .muted{color:var(--muted);font-size:12px;line-height:1.7;margin:0}
   code{display:inline-block;background:#f2f5fb;border:1px solid #e6eaf2;border-radius:6px;padding:2px 7px;font-size:11px;color:#344054;margin:2px 4px 2px 0}
-  .pinrow{display:flex;align-items:center;gap:8px;margin:14px 0}
+  .pinrow{display:flex;flex-direction:column;align-items:flex-start;gap:10px;margin:14px 0}.pinrow .copy{flex:0 0 auto;white-space:nowrap}
   .pin{font:700 23px/1.2 ui-monospace,SFMono-Regular,Menlo,monospace;letter-spacing:4px;color:var(--brand);word-break:break-all}
   .qr{margin:14px 0;width:100%;aspect-ratio:1;max-height:210px;border:1px solid var(--line);border-radius:14px;background:#fff;display:flex;align-items:center;justify-content:center;overflow:hidden}
   .qr img{width:100%;height:100%;object-fit:contain}.qr.empty{color:#98a2b3;font-size:12px;background:#fafbfc}
@@ -422,32 +594,40 @@ function adminHtml(s) {
   </style></head><body><div class="wrap">
   <div class="top"><div class="brandrow"><div class="mark"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M10 13a5 5 0 0 0 7.1.1l2-2a5 5 0 0 0-7.1-7.1l-1.1 1.1"/><path d="M14 11a5 5 0 0 0-7.1-.1l-2 2A5 5 0 0 0 12 20l1.1-1.1"/></svg></div>
   <div><div class="eyebrow">DSH Link</div><h1>远程连接控制台</h1><p class="sub">网关 :${esc(s.proxyPort)} → DSH Web :${esc(s.dshPort)}</p></div></div>
-  <div class="pills">${pill(s.proxyRunning, '网关运行中')}${pill(s.dshWebReachable, '桌面 DSH 在线')}${pill(s.lanEnabled, '局域网已开启')}${pill(tunnelPhase === 'running', '公网已连接')}</div></div>
+  <div class="pills">${pill(s.proxyRunning, '网关运行中')}${pill(s.dshWebReachable, '桌面 DSH 在线')}${pill(s.lanEnabled, '局域网已开启')}${pill(tunnelPhase === 'running', '公网已连接')}${pill(s.security?.autoStopEnabled !== false, '自动防护')}</div></div>
   <div class="grid">
   <div class="card"><h2><span>⌁</span>局域网连接</h2><p class="muted">手机与电脑连同一个 WiFi 时使用。</p>
   ${s.lanEnabled ? `
   <div>${addresses}</div>
+  ${!lanLocal
+    ? '<p class="muted" style="margin-top:12px">局域网密码与二维码仅在本机控制台可见。请坐到电脑前打开 127.0.0.1 控制台查看，网络端无法读取。</p>'
+    : sensitive ? `
   <div class="pinrow"><div class="pin">${esc(s.lanPin)}</div><button class="ghost copy" onclick='copyText(${JSON.stringify(s.lanPin)}, "局域网密码")'>${ico.copy}复制密码</button></div>
   ${qr(s.lanQr, '局域网二维码')}
-  <div class="urlrow"><a class="url" href="${esc(s.lanUrl || '#')}">${esc(s.lanUrl || '尚未生成地址')}</a><button class="ghost copy" onclick='copyText(${JSON.stringify(s.lanUrl || '')}, "连接地址")'>${ico.copy}复制地址</button></div>
+  <div class="urlrow"><a class="url" href="${esc(s.lanUrl || '#')}">${esc(s.lanUrl || '尚未生成地址')}</a><button class="ghost copy" onclick='copyText(${JSON.stringify(s.lanUrl || '')}, "连接地址")'>${ico.copy}复制地址</button></div>`
+    : '<p class="muted" style="margin-top:12px">局域网密码验证已关闭，地址与二维码已隐藏。请先在电脑本机开启密码验证。</p>'}
   <div class="actions two"><button class="ghost" onclick='${post('lan.setEnabled', { on: false })}'>${ico.power}关闭局域网</button>
-  <button class="ghost" onclick='${post('pin.lanRefresh', {})}'>${ico.refresh}刷新密码</button>
-  <button class="ghost" onclick='${post('lanAuthSetEnabled', { on: !s.lanAuthEnabled })}'>${ico.lock}${s.lanAuthEnabled ? '关闭密码验证' : '开启密码验证'}</button></div>`
+  ${s.lanAuthEnabled
+    ? `<button class="ghost" ${tunnelPhase === 'running' ? 'disabled title="请先关闭公网隧道"' : ''} onclick='${post('lanAuthSetEnabled', { on: false })}'>${ico.lock}关闭密码验证</button>`
+    : `<button class="ghost" onclick='${post('lanAuthSetEnabled', { on: true })}'>${ico.lock}开启密码验证</button>`}</div>`
   : `<p class="muted" style="margin-top:12px">局域网未开启，开启后才会显示地址、二维码和密码。</p><div class="actions one"><button onclick='${post('lan.setEnabled', { on: true })}'>${ico.power}开启局域网</button></div>`}</div>
   <div class="card"><h2><span>◎</span>公网连接</h2><p class="muted">通过 Cloudflare 隧道访问，离开家也能用。公网密码独立于局域网。</p>
-  ${tunnelPhase === 'running' && s.publicUrl ? `
+  ${tunnelPhase === 'running' && s.publicUrl && sensitive ? `
   <div class="pinrow"><div class="pin">${esc(s.publicPin)}</div><button class="ghost copy" onclick='copyText(${JSON.stringify(s.publicPin)}, "公网密码")'>${ico.copy}复制密码</button></div>
   ${qr(s.publicQr, '公网二维码')}
   <div class="urlrow"><span class="url">${esc(s.publicUrl)}</span><button class="ghost copy" onclick='copyText(${JSON.stringify(s.publicUrl)}, "连接地址")'>${ico.copy}复制地址</button></div>
   <p class="muted" style="margin-top:-2px">二维码只含连接地址，不含密码；在手机端输入上方密码完成验证。</p>`
+  : tunnelPhase === 'running' && !sensitive
+    ? '<p class="muted" style="margin-top:12px">公网密码与地址已隐藏。请先开启局域网密码验证，再回到本机控制台查看。</p>'
   : `<p class="muted" style="margin-top:12px">公网未开启，开启后才会显示地址、二维码和密码。</p>`}
   <div class="actions two">
   <button id="btnTunnelStart" class="${tunnelPhase === 'running' ? 'ghost' : ''}" ${tunnelBusy || tunnelPhase === 'running' ? 'disabled' : ''} onclick='startTunnel()'>${ico.globe}${tunnelPhase === 'downloading' ? '<span class="spinner"></span>下载组件中…' : tunnelPhase === 'starting' ? '<span class="spinner"></span>正在连接…' : '开启公网'}</button>
   <button id="btnTunnelStop" class="ghost" ${tunnelBusy || tunnelPhase !== 'running' ? 'disabled' : ''} onclick='stopTunnel()'>${ico.power}${tunnelPhase === 'stopping' ? '<span class="spinner"></span>正在关闭…' : '关闭公网'}</button></div>
   <p class="muted ${tunnelBusy ? 'phase-busy' : ''}" id="tunnelPhaseText" style="margin-top:12px">隧道状态：${esc(phaseText[tunnelPhase] || tunnelPhase)}${s.tunnel.error ? ' · ' + esc(s.tunnel.error) : ''}</p></div>
   <div class="card"><h2><span>⚙</span>设置与诊断</h2>
-  <p class="muted">隧道模式：${esc(s.tunnelConfig.mode)}${s.tunnelConfig.hostname ? ' · ' + esc(s.tunnelConfig.hostname) : ''} · 局域网密码验证：${s.lanAuthEnabled ? '开启' : '关闭'}</p>
-  <div class="field"><input id="customPin" placeholder="自定义密码（8-64 位）" maxlength="64"><button onclick='setPin()'>${ico.save}设置公网密码</button></div>
+  ${sensitive ? `<p class="muted">隧道模式：${esc(s.tunnelConfig.mode)}${s.tunnelConfig.hostname ? ' · ' + esc(s.tunnelConfig.hostname) : ''} · 局域网密码验证：${s.lanAuthEnabled ? '开启' : '关闭'}</p>` : '<p class="muted">隧道配置已隐藏（局域网密码验证关闭）。</p>'}
+  <p class="note" style="margin-top:12px">访问密码由系统每次启动时自动生成（20 位字母、数字与符号），不再提供手动设置。局域网密码属于本机机密，仅本机控制台可见，网络端（含已登录的手机）不会返回。检测到连续爆破时：公网入口自动隔离、轮换密码并在冷却后恢复；局域网来源按 IP 封禁。本机控制台始终保持可用。</p>
+  ${s.security?.lastLock ? `<p class="muted" style="margin-top:10px;color:#b42318">上次安全停服：${esc(s.security.lastLock.reason)} · ${new Date(s.security.lastLock.at).toLocaleString('zh-CN')}</p>` : ''}
   <div class="actions two"><button class="ghost" onclick='location.reload()'>${ico.refresh}刷新状态</button>
   <button class="danger" onclick='${ask('这会清空设置并轮换密码，确定继续？', 'link.reset', { confirm: true })}'>${ico.reset}恢复默认</button></div></div>
   <div class="card"><h2><span>↻</span>数据是怎么同步的</h2>
@@ -553,7 +733,6 @@ function adminHtml(s) {
     if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(text).then(done,function(){fallback()})}else{fallback()}
     function fallback(){var i=document.createElement('textarea');i.value=text;document.body.appendChild(i);i.select();try{document.execCommand('copy');done()}catch(e){toast('复制失败，请长按选择',true)}document.body.removeChild(i)}
   }
-  function setPin(){var v=document.getElementById('customPin').value.trim();if(v.length<8||v.length>64){toast('密码长度需为 8-64 位',true);return}act('pin.set',{which:'public',value:v})}
   renderTunnel(tunnelState,${JSON.stringify(s.tunnel.error || '')});
   if(tunnelBusy)watchTunnel();
   window.act=act;

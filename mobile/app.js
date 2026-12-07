@@ -4,6 +4,9 @@
 const $ = (id) => document.getElementById(id);
 const STORE = 'dsh-link-connections';
 const STATUS_POLL_MS = 5000;
+// PWA 没有 Keystore：密码只留在当前页面内存，localStorage 仅保存地址与名称，
+// 避免同源的 DSH Web 页面（或 XSS）读取到已配对密码。
+const memoryPins = new Map();
 
 let statusTimer = null;
 let renderSeq = 0;
@@ -29,11 +32,58 @@ function hideConnecting() {
   $('connecting')?.classList.add('hidden');
 }
 
-function loadConnections() {
-  try { return JSON.parse(localStorage.getItem(STORE) || '[]'); } catch { return []; }
+function parseConnections(raw) {
+  const parsed = JSON.parse(raw || '[]');
+  return Array.isArray(parsed) ? parsed : [];
 }
+
+function loadConnections() {
+  // APK 的连接密码放在 Android Keystore 加密存储里。
+  try {
+    if (window.DshNative && typeof window.DshNative.getConnections === 'function') {
+      const list = parseConnections(window.DshNative.getConnections());
+      if (list.length) return list;
+      const legacy = parseConnections(localStorage.getItem(STORE));
+      if (legacy.length) {
+        saveConnections(legacy);
+        localStorage.removeItem(STORE);
+        return legacy;
+      }
+      return list;
+    }
+  } catch { /* fall through */ }
+  let list = [];
+  try { list = parseConnections(localStorage.getItem(STORE)); } catch { /* ignore */ }
+  // 一次性迁移历史明文密码到内存，并从 localStorage 抹掉。
+  let migrated = false;
+  for (const item of list) {
+    if (item.pin) { memoryPins.set(item.host, item.pin); migrated = true; }
+  }
+  if (migrated) {
+    try {
+      localStorage.setItem(STORE, JSON.stringify(list.map(({ name, host }) => ({ name, host }))));
+    } catch { /* ignore */ }
+  }
+  return list.map((item) => ({ ...item, pin: memoryPins.get(item.host) || '' }));
+}
+
 function saveConnections(list) {
-  localStorage.setItem(STORE, JSON.stringify(list.slice(0, 12)));
+  const safe = list.slice(0, 12);
+  try {
+    if (window.DshNative && typeof window.DshNative.saveConnections === 'function') {
+      window.DshNative.saveConnections(JSON.stringify(safe));
+      return;
+    }
+  } catch { /* fall through */ }
+  const keep = new Set(safe.map((item) => item.host));
+  for (const item of safe) {
+    if (item.pin) memoryPins.set(item.host, item.pin);
+  }
+  for (const key of [...memoryPins.keys()]) if (!keep.has(key)) memoryPins.delete(key);
+  // 只持久化非敏感字段；密码随页面生命周期消失。
+  try {
+    localStorage.setItem(STORE, JSON.stringify(safe.map(({ name, host }) => ({ name, host }))));
+  } catch { /* ignore */ }
 }
 
 function normalizeHost(input) {
@@ -273,18 +323,45 @@ async function verifyAndSave(hostInput, pinInput) {
   const host = normalizeHost(hostInput);
   const pin = String(pinInput || '').trim();
   if (!pin) throw new Error('请输入访问密码');
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 6000);
   const probe = new URL(`${host}/dsh-link/health`);
   let res;
   try {
-    res = await fetch(probe, { redirect: 'follow', cache: 'no-store' });
+    res = await fetch(probe, { redirect: 'follow', cache: 'no-store', signal: controller.signal });
   } catch {
+    clearTimeout(timer);
     throw new Error('无法连接电脑，请检查地址、端口与网络');
   }
-  if (!res.ok) throw new Error(`连接被拒绝（HTTP ${res.status}），请检查地址`);
+  if (!res.ok) {
+    clearTimeout(timer);
+    throw new Error(`连接被拒绝（HTTP ${res.status}），请检查地址`);
+  }
 
-  // 认证交给 WebView 顶层导航：/?token=... 会由网关校验密码，
-  // DSH Web 的 Strict cookie 也只有在顶层导航时才会正确写入和携带。
-  // 这里不做跨源 fetch 登录，否则会误判为密码错误。
+  // 配对时必须先验证密码，不能把任意输入的密码存下来再等打开时失败。
+  // 专用校验接口不种 cookie、不代理业务，避免跨源 fetch 登录的 cookie 误判。
+  const verify = new URL(`${host}/dsh-link/verify`);
+  let verified;
+  try {
+    verified = await fetch(verify, {
+      method: 'POST',
+      credentials: 'omit',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: `token=${encodeURIComponent(pin)}`,
+      signal: controller.signal,
+      cache: 'no-store',
+    });
+  } catch {
+    clearTimeout(timer);
+    throw new Error('无法验证访问密码，请检查网络或稍后重试');
+  }
+  clearTimeout(timer);
+  if (verified.status === 401) throw new Error('访问密码不正确，请重新输入');
+  if (verified.status === 429) throw new Error('尝试次数过多，请稍后再试');
+  if (!verified.ok) throw new Error(`密码验证失败（HTTP ${verified.status}）`);
+
+  // 认证交给 WebView 顶层导航：原生用 POST 换 cookie 后加载干净地址，
+  // PWA 则由登录接口种同源 cookie。密码不会进入可见 URL。
 
   const list = loadConnections();
   const next = { name: new URL(host).hostname, host, pin };
@@ -371,12 +448,14 @@ let scanTimer = null;
 function applyScannedText(text) {
   try {
     const url = new URL(text);
-    const pin = url.searchParams.get('token') || '';
+    // 地址里的 token 一律丢弃：密码只能由用户手动输入并经 /dsh-link/verify 校验，
+    // 恶意二维码不能预填密码诱导连接到假页面。
     url.search = '';
+    url.hash = '';
     $('hostInput').value = url.toString().replace(/\/$/, '');
-    $('pinInput').value = pin;
+    $('pinInput').value = '';
     show('addForm');
-    toast('已识别二维码，请确认后连接');
+    toast('已识别地址，请输入电脑端显示的密码');
   } catch {
     toast('二维码内容不是有效的 DSH Link 地址');
   }
@@ -422,17 +501,12 @@ function stopScan() {
 }
 $('btnScan').onclick = startScan;
 
-// 二维码直达：网关会种 cookie 并展示 DSH；这里只在 PWA 首页保存配对信息。
+// 不再从 URL 里的 token 自动保存配对信息：任何密码必须先经过 /dsh-link/verify 校验。
 try {
   const here = new URL(location.href);
-  const token = here.searchParams.get('token');
-  if (token && here.pathname === '/app/') {
-    const host = here.origin;
-    const list = loadConnections();
-    saveConnections([{ name: here.hostname, host, pin: token }, ...list.filter((x) => x.host !== host)]);
-    here.search = '';
+  if (here.searchParams.has('token')) {
+    here.searchParams.delete('token');
     history.replaceState(null, '', here);
-    toast('配对信息已保存');
   }
 } catch { /* ignore */ }
 

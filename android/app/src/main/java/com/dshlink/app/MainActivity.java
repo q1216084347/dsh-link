@@ -6,8 +6,12 @@ import android.app.NotificationManager;
 import android.app.Activity;
 import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.net.Uri;
+import android.security.keystore.KeyGenParameterSpec;
+import android.security.keystore.KeyProperties;
+import android.util.Base64;
 import android.os.Build;
 import android.graphics.Bitmap;
 import android.graphics.Color;
@@ -37,17 +41,29 @@ import androidx.core.view.WindowInsetsCompat;
 import com.google.zxing.integration.android.IntentIntegrator;
 import com.google.zxing.integration.android.IntentResult;
 
+import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.net.URLEncoder;
+import java.nio.charset.StandardCharsets;
+import java.security.GeneralSecurityException;
+import java.security.KeyStore;
+import javax.crypto.Cipher;
+import javax.crypto.KeyGenerator;
+import javax.crypto.SecretKey;
+import javax.crypto.spec.GCMParameterSpec;
 
 public class MainActivity extends AppCompatActivity {
     private static final String CHANNEL_ID = "dsh-link";
     private static final int REQ_CAMERA = 1001;
+    private static final String SECURE_PREFS = "dsh_link_secure";
+    private static final String CONNECTIONS_KEY = "connections";
+    private static final String KEY_ALIAS = "dsh_link_connections_key";
     private WebView webView;
+    private SharedPreferences securePrefs;
     // 应用总是从本地首页启动；页面切换时由 onPageStarted 更新。
     // JavaBridge 线程会读取它，必须用 volatile 保证可见性。
     private volatile boolean localPage = true;
@@ -55,6 +71,7 @@ public class MainActivity extends AppCompatActivity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        securePrefs = getSharedPreferences(SECURE_PREFS, MODE_PRIVATE);
 
         // Android 15 强制 edge-to-edge，系统栏图标会画在窗口顶部。
         // 用原生占位条占据真实状态栏/导航栏高度，WebView 永远从占位条下方开始，
@@ -116,9 +133,11 @@ public class MainActivity extends AppCompatActivity {
         s.setMediaPlaybackRequiresUserGesture(false);
         s.setLoadWithOverviewMode(true);
         s.setUseWideViewPort(true);
-        s.setAllowUniversalAccessFromFileURLs(true);
-        s.setAllowFileAccessFromFileURLs(true);
-        s.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
+        // 本地页面只用 CORS 白名单访问网关；不给 file:// JS 跨源读任意文件的权限。
+        s.setAllowUniversalAccessFromFileURLs(false);
+        s.setAllowFileAccessFromFileURLs(false);
+        // 隧道地址是 HTTPS，绝不允许加载 HTTP 子资源，避免中间人注入。
+        s.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
         s.setCacheMode(WebSettings.LOAD_DEFAULT);
         s.setUserAgentString(s.getUserAgentString() + " DshLink/0.1");
 
@@ -171,6 +190,64 @@ public class MainActivity extends AppCompatActivity {
         return webView != null && !isFinishing() && !isDestroyed();
     }
 
+    /** 配对信息（含访问密码）用 Android Keystore 中的 AES-GCM 密钥加密后保存。 */
+    private SecretKey connectionsKey() throws GeneralSecurityException {
+        KeyStore store = KeyStore.getInstance("AndroidKeyStore");
+        try {
+            store.load(null);
+        } catch (java.io.IOException e) {
+            throw new GeneralSecurityException(e);
+        }
+        if (!store.containsAlias(KEY_ALIAS)) {
+            KeyGenerator generator = KeyGenerator.getInstance(
+                    KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore");
+            generator.init(new KeyGenParameterSpec.Builder(KEY_ALIAS,
+                    KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT)
+                    .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                    .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                    .setKeySize(256)
+                    .build());
+            generator.generateKey();
+        }
+        return (SecretKey) store.getKey(KEY_ALIAS, null);
+    }
+
+    private String encryptConnections(String plain) throws GeneralSecurityException {
+        Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+        cipher.init(Cipher.ENCRYPT_MODE, connectionsKey());
+        byte[] iv = cipher.getIV();
+        byte[] encrypted = cipher.doFinal(plain.getBytes(StandardCharsets.UTF_8));
+        return Base64.encodeToString(iv, Base64.NO_WRAP) + "."
+                + Base64.encodeToString(encrypted, Base64.NO_WRAP);
+    }
+
+    private String decryptConnections(String stored) throws GeneralSecurityException {
+        String[] parts = stored.split("\\.", 2);
+        if (parts.length != 2) throw new GeneralSecurityException("invalid payload");
+        Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+        cipher.init(Cipher.DECRYPT_MODE, connectionsKey(),
+                new GCMParameterSpec(128, Base64.decode(parts[0], Base64.NO_WRAP)));
+        return new String(cipher.doFinal(Base64.decode(parts[1], Base64.NO_WRAP)),
+                StandardCharsets.UTF_8);
+    }
+
+    private String readConnections() {
+        try {
+            String stored = securePrefs.getString(CONNECTIONS_KEY, null);
+            return stored == null ? "[]" : decryptConnections(stored);
+        } catch (Exception e) {
+            return "[]";
+        }
+    }
+
+    private void writeConnections(String json) {
+        try {
+            new JSONArray(json); // 拒绝非数组内容，避免桥把任意字符串写进存储。
+            securePrefs.edit().putString(CONNECTIONS_KEY, encryptConnections(json)).apply();
+        } catch (Exception ignored) {
+        }
+    }
+
     /** 只有本地首页能调用 DshNative；远程页面/外链调用直接拒绝。 */
     private boolean callerIsLocal() {
         return isActive() && localPage;
@@ -214,6 +291,19 @@ public class MainActivity extends AppCompatActivity {
     }
 
     public class JsBridge {
+        /** 读取加密保存的配对列表；只有本地首页可以调用。 */
+        @JavascriptInterface
+        public String getConnections() {
+            return callerIsLocal() ? readConnections() : "[]";
+        }
+
+        /** 写入配对列表；密码以 Keystore 密钥加密，不落明文 localStorage。 */
+        @JavascriptInterface
+        public void saveConnections(String json) {
+            if (!callerIsLocal() || json == null || json.length() > 64 * 1024) return;
+            writeConnections(json);
+        }
+
         /**
          * 用密码换取网关会话 cookie，再让 WebView 打开干净地址。
          * 密码只出现在 POST 表单里，不进入地址栏、二维码或历史记录。
@@ -264,7 +354,8 @@ public class MainActivity extends AppCompatActivity {
                             String base = host.endsWith("/") ? host.substring(0, host.length() - 1) : host;
                             CookieManager cm = CookieManager.getInstance();
                             cm.setAcceptCookie(true);
-                            if (Build.VERSION.SDK_INT >= 21) cm.setAcceptThirdPartyCookies(webView, true);
+                            // 会话 cookie 由原生显式写入第一方域名，不需要第三方 Cookie。
+                            if (Build.VERSION.SDK_INT >= 21) cm.setAcceptThirdPartyCookies(webView, false);
                             cm.setCookie(base, "dsh_link_session=; Max-Age=0; Path=/");
                             cm.setCookie(base, responseCookie);
                             if (Build.VERSION.SDK_INT >= 21) cm.flush();

@@ -1,6 +1,7 @@
 // DSH Web 设置页 ↔ 网关的本地 RPC 通道（仅 loopback 可信）。
 
 import { LINK_RPC_CHANNEL } from './service.js';
+import { hostName } from './core.js';
 
 const SEG = /^[A-Za-z0-9_$.-]+$/;
 
@@ -21,7 +22,7 @@ function bad(rpcId, message) {
 
 function trustedLoopback(req) {
   const host = String(req.headers?.host ?? '');
-  const name = host.split(':')[0];
+  const name = hostName(host);
   if (!['127.0.0.1', 'localhost', '::1'].includes(name)) return false;
   if (req.headers['sec-fetch-site'] === 'cross-site') return false;
   const origin = req.headers.origin;
@@ -29,12 +30,24 @@ function trustedLoopback(req) {
   try { return new URL(origin).host === host; } catch { return false; }
 }
 
+function requestKind(request) {
+  const kind = String(request?.headers?.get?.('x-dsh-link-client-kind') || '').toLowerCase();
+  return ['lan', 'public', 'loopback'].includes(kind) ? kind : 'loopback';
+}
+
 export function installLinkRpc(ctx, service, log = () => {}) {
-  const handler = async (endpoint, payload = {}, signal) => {
+  const handler = async (endpoint, payload = {}, signal, request = null) => {
     if (signal?.aborted) {
       return { ok: false, error: { code: 'cancelled', message: 'cancelled', details: {} } };
     }
-    return service.rpcHandler(endpoint, payload);
+    // 插件跑在 DSH Web 进程里，网关代理过来的请求 Host 已被改写成 loopback；
+    // 必须用网关写入的来源头判断可见性，否则网络端能读到本机机密。
+    const kind = requestKind(request);
+    return service.rpcHandler(endpoint, payload, {
+      kind,
+      sensitive: kind === 'loopback' || kind === 'public' || service.settings.lanAuthEnabled,
+      lanLocal: kind === 'loopback',
+    });
   };
 
   const fetchHandler = {
@@ -58,7 +71,7 @@ export function installLinkRpc(ctx, service, log = () => {}) {
         });
       }
       try {
-        const result = await handler(endpoint, body.payload, request.signal);
+        const result = await handler(endpoint, body.payload, request.signal, request);
         return new Response(response(rpcId, result), {
           status: 200, headers: { 'content-type': 'application/json' },
         });

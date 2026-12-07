@@ -17,10 +17,8 @@ window.__ModuleLoader__.load({
       status: 'link.status',
       tunnelStart: 'tunnel.start',
       tunnelStop: 'tunnel.stop',
-      refreshLanPin: 'pin.lanRefresh',
       lanSetEnabled: 'lan.setEnabled',
       lanAuthSetEnabled: 'lanAuth.setEnabled',
-      setPin: 'pin.set',
     };
 
     var ICON = {
@@ -103,8 +101,6 @@ window.__ModuleLoader__.load({
       var setBusy = busy[0];
       var error = useState('');
       var setError = error[0];
-      var custom = useState('');
-      var setCustom = custom[1];
       var toast = useState('');
       var setToast = toast[1];
       var pollRef = useRef(null);
@@ -148,7 +144,7 @@ window.__ModuleLoader__.load({
       function act(endpoint, payload) {
         setBusy(true);
         call(endpoint, payload).then(function (next) {
-          setStatus(next); setBusy(false); notify('已更新');
+          setStatus(next); if (next && next.pin) setCustom(next.pin); setBusy(false); notify('已更新');
         }).catch(function (e) { setError(e.message); setBusy(false); notify('操作失败：' + e.message); });
       }
 
@@ -260,12 +256,14 @@ window.__ModuleLoader__.load({
             pill(status.lanEnabled, status.lanEnabled ? '已开启' : '已关闭')),
           h('p', { style: C.muted }, '手机连同一 WiFi 时扫码或手动输入：'),
           lanOn ? h('div', null,
-            pinRow(status.lanPin, '局域网密码'),
-            qr(status.lanQr, '局域网二维码'),
-            addressRow(status.lanUrl, '连接地址'),
+            status.lanPin
+              ? h('div', null,
+                pinRow(status.lanPin, '局域网密码'),
+                qr(status.lanQr, '局域网二维码'),
+                addressRow(status.lanUrl, '连接地址'))
+              : h('p', { style: { ...C.muted, marginTop: 12 } }, '局域网密码与二维码仅在本机控制台可见，请在电脑前查看。'),
             actions([
               { icon: 'power', label: '关闭局域网', onClick: function () { act(EP.lanSetEnabled, { on: false }); } },
-              { icon: 'refresh', label: '刷新密码', onClick: function () { act(EP.refreshLanPin); } },
             ])
           ) : h('div', null,
             h('p', { style: { ...C.muted, marginTop: 12 } }, '局域网未开启，开启后才会显示地址、二维码和密码。'),
@@ -297,21 +295,12 @@ window.__ModuleLoader__.load({
 
         h('div', { style: C.card },
           h('div', { style: C.row },
-            h('h3', { style: { ...C.title, display: 'flex', alignItems: 'center', gap: 8 } }, ico('lock'), '设置'),
-            pill(status.dshWebReachable, status.dshWebReachable ? '桌面 DSH 在线' : '桌面 DSH 未就绪')),
-          h('div', { style: { ...C.row, marginTop: 12, flexWrap: 'nowrap', gap: 7 } },
-            h('input', {
-              value: custom, onChange: function (e) { setCustom(e.target.value); },
-              placeholder: '自定义 8-64 位密码', style: C.input,
-            }),
-            h('button', {
-              style: { ...C.btn, marginTop: 0, flex: '0 0 auto' }, disabled: busy,
-              onClick: function () {
-                var v = (custom || '').trim();
-                if (v.length < 8 || v.length > 64) { notify('密码长度需为 8-64 位'); return; }
-                act(EP.setPin, { which: 'public', value: v });
-              },
-            }, '设置公网密码')),
+            h('h3', { style: { ...C.title, display: 'flex', alignItems: 'center', gap: 8 } }, ico('lock'), '安全设置'),
+            pill(status.security && status.security.autoStopEnabled !== false, '自动防护')),
+          h('p', { style: { ...C.muted, marginTop: 12 } },
+            '访问密码完全由系统管理：每次启动网关都会自动生成 20 位字母、数字与符号密码，控制台只展示当前密码，不能手动设置。'),
+          h('p', { style: { ...C.muted, marginTop: 6 } },
+            '检测到连续密码爆破时：公网入口自动隔离并轮换密码，冷却后恢复；局域网来源按 IP 封禁，本机控制台始终可用。'),
           h('p', { style: { ...C.muted, color: '#e5484d', minHeight: 18 } }, error || '')),
 
         h('div', {

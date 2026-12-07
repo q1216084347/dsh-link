@@ -3,26 +3,54 @@
 // cookie 绑定进程密钥、登录限速），不复制其源码。
 
 import { createHash, randomInt, randomBytes, timingSafeEqual } from 'node:crypto';
-import { mkdirSync, readFileSync, writeFileSync, existsSync } from 'node:fs';
+import { mkdirSync, readFileSync, writeFileSync, renameSync, existsSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { homedir } from 'node:os';
 
 export const LINK_NAME = 'dsh-link';
-export const PIN_RE = /^[A-Za-z0-9]{8,64}$/;
+// 密码完全由系统生成：20 位大小写字母 + 数字 + 符号。
+// 这里保留 regex 用于校验历史格式与登录输入，但不再提供任何手动设置入口。
+export const PIN_RE = /^[A-Za-z0-9!@#$%^&*_\-+=.]{8,64}$/;
+const PIN_UPPER = 'ABCDEFGHJKLMNPQRSTUVWXYZ';
+const PIN_LOWER = 'abcdefghijkmnopqrstuvwxyz';
+const PIN_DIGITS = '23456789';
+const PIN_SYMBOLS = '!@#$%^&*_-+=';
+const PIN_ALL = PIN_UPPER + PIN_LOWER + PIN_DIGITS + PIN_SYMBOLS;
 const SESSION_COOKIE = 'dsh_link_session';
-const COOKIE_MAX_AGE = 30 * 24 * 60 * 60;
+const COOKIE_MAX_AGE = 7 * 24 * 60 * 60;
 
 export function dshHome(explicit) {
   return explicit || process.env.DSH_HOME || join(homedir(), '.dsh');
 }
 
-export function newPin() {
-  return String(randomInt(10_000_000, 100_000_000));
+function pick(chars) {
+  return chars[randomInt(0, chars.length)];
+}
+
+/** 生成 20 位强密码：大小写字母、数字、符号都至少出现一次，顺序随机。 */
+export function newPin(length = 20) {
+  const size = Math.max(12, Math.min(64, Number(length) || 20));
+  const chars = [pick(PIN_UPPER), pick(PIN_LOWER), pick(PIN_DIGITS), pick(PIN_SYMBOLS)];
+  while (chars.length < size) chars.push(pick(PIN_ALL));
+  for (let i = chars.length - 1; i > 0; i -= 1) {
+    const j = randomInt(0, i + 1);
+    [chars[i], chars[j]] = [chars[j], chars[i]];
+  }
+  return chars.join('');
 }
 
 function writePrivate(path, value) {
   mkdirSync(dirname(path), { recursive: true });
   writeFileSync(path, String(value), { mode: 0o600 });
+  return String(value);
+}
+
+/** 先写临时文件再原子替换，避免轮换中途崩溃留下半截密码文件。 */
+function writePrivateAtomic(path, value) {
+  mkdirSync(dirname(path), { recursive: true });
+  const tmp = `${path}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
+  writeFileSync(tmp, String(value), { mode: 0o600 });
+  renameSync(tmp, path);
   return String(value);
 }
 
@@ -72,18 +100,53 @@ export function createSettings(home = dshHome()) {
     save,
     getPublicPin() { return readPinFile(pinPath) || writePrivate(pinPath, newPin()); },
     getLanPin() { return readPinFile(lanPinPath) || writePrivate(lanPinPath, newPin()); },
-    setPin(kind, value) {
-      const v = String(value ?? '').trim();
-      if (!PIN_RE.test(v)) throw new Error('密码必须是 8–64 位英文字母或数字');
-      writePrivate(kind === 'public' ? pinPath : lanPinPath, v);
-      save({ [`${kind}PinCustom`]: true });
-      return v;
+    /** 系统自动轮换单个密码，不绑定自定义标记，也不产生用户可设置的入口。 */
+    rotatePublicPin() { return writePrivateAtomic(pinPath, newPin()); },
+    /** 每次服务启动都重置两条密码；先提升代数再原子替换文件，崩溃时旧会话也会失效。 */
+    rotateAllPins() {
+      const publicPin = newPin();
+      const lanPin = newPin();
+      // 清掉历史自定义标记，避免旧配置继续影响轮换判断。
+      save({
+        publicEpoch: Number(settings.getCredentialEpoch('public')) + 1,
+        lanEpoch: Number(settings.getCredentialEpoch('lan')) + 1,
+        publicPinCustom: undefined,
+        lanPinCustom: undefined,
+      });
+      writePrivateAtomic(pinPath, publicPin);
+      writePrivateAtomic(lanPinPath, lanPin);
+      return { publicPin, lanPin };
     },
-    rotatePublicPin() {
-      if (load().publicPinCustom) return settings.getPublicPin();
-      return writePrivate(pinPath, newPin());
+    getCredentialEpoch(kind) {
+      const key = kind === 'public' ? 'publicEpoch' : 'lanEpoch';
+      return String(Number(load()[key]) || 0);
     },
-    refreshLanPin() { return writePrivate(lanPinPath, newPin()); },
+    bumpCredentialEpoch(kind) {
+      const key = kind === 'public' ? 'publicEpoch' : 'lanEpoch';
+      const next = Number(settings.getCredentialEpoch(kind)) + 1;
+      save({ [key]: next });
+      return next;
+    },
+    /** 安全停服标记：待下次启动消费；lastSecurityLock 仅用于控制台展示。 */
+    getSecurityLock() {
+      const value = load().securityLock;
+      return value && typeof value === 'object' ? value : null;
+    },
+    getLastSecurityLock() {
+      const value = load().lastSecurityLock;
+      return value && typeof value === 'object' ? value : null;
+    },
+    setSecurityLock(info = {}) {
+      const lock = {
+        reason: String(info.reason || '检测到疑似攻击'),
+        count: Number(info.count) || 0,
+        at: Number(info.at) || Date.now(),
+        scope: String(info.scope || 'unknown'),
+      };
+      save({ securityLock: lock, lastSecurityLock: lock });
+      return lock;
+    },
+    clearSecurityLock() { save({ securityLock: undefined }); },
     get lanEnabled() { return load().lanEnabled !== false; },
     setLanEnabled(on) { return !!save({ lanEnabled: on !== false }).lanEnabled; },
     get lanAuthEnabled() { return load().lanAuthEnabled !== false; },
@@ -115,26 +178,61 @@ export function createSettings(home = dshHome()) {
       for (const p of [pinPath, lanPinPath, settingsPath]) {
         try { writeFileSync(p, ''); } catch { /* ignore */ }
       }
-      return { publicPin: settings.getPublicPin(), lanPin: settings.getLanPin() };
+      const publicPin = settings.getPublicPin();
+      const lanPin = settings.getLanPin();
+      settings.bumpCredentialEpoch('public');
+      settings.bumpCredentialEpoch('lan');
+      return {
+        publicPin,
+        lanPin,
+        publicEpoch: settings.getCredentialEpoch('public'),
+        lanEpoch: settings.getCredentialEpoch('lan'),
+      };
     },
   };
+
+  // 一次性升级旧版纯数字密码（包括被标记为自定义的）：数字 PIN 熵太低，
+  // 自动换成大小写字母 + 数字 + 符号的强密码，并使旧会话失效。
+  if (!load().pinPolicyUpgraded) {
+    for (const [kind, path] of [['public', pinPath], ['lan', lanPinPath]]) {
+      const current = readPinFile(path);
+      if (current && /^[0-9]+$/.test(current)) {
+        writePrivate(path, newPin());
+        settings.bumpCredentialEpoch(kind);
+      }
+    }
+    save({ pinPolicyUpgraded: true });
+  }
   return settings;
 }
 
-/** Host 分类：fail closed —— 只有 loopback / 私网算内网，其余域名一律公网。 */
-export function classifyHost(rawHost) {
-  let name = String(rawHost ?? '').trim().toLowerCase();
+/** 从 Host 头提取主机名（去掉端口与 IPv6 方括号）。 */
+export function hostName(rawHost) {
+  const name = String(rawHost ?? '').trim().toLowerCase();
   if (name.startsWith('[')) {
     const end = name.indexOf(']');
-    name = end >= 0 ? name.slice(1, end) : name;
-  } else {
-    name = name.replace(/:\d+$/, '');
+    return end >= 0 ? name.slice(1, end) : '';
   }
-  if (name === 'localhost' || name === '0.0.0.0' || name === '::1' || /^127\./.test(name)) return 'loopback';
-  if (/^(?:10\.|192\.168\.|172\.(?:1[6-9]|2\d|3[01])\.|100\.(?:6[4-9]|[7-9]\d|1(?:0\d|1\d|2[0-7]))\.)/.test(name)) return 'lan';
-  if (/^(?:fe80:|f[cd][0-9a-f]{2}:)/.test(name) && name.includes(':')) return 'lan';
-  if (name === '' || name.includes(':')) return 'loopback';
-  if (name.endsWith('.local') || !name.includes('.')) return 'lan';
+  // 无方括号的 IPv6 字面量（如 ::1）末段也可能只有数字，不能当端口剥掉。
+  if (name.indexOf(':') !== name.lastIndexOf(':')) return name;
+  return name.replace(/:\d+$/, '');
+}
+
+/** Host 分类：fail closed —— 空 Host 按公网处理，绝不当成 loopback。 */
+export function classifyHost(rawHost) {
+  const name = hostName(rawHost);
+  if (!name) return 'public';
+  if (name === 'localhost' || name === '0.0.0.0') return 'loopback';
+  // IPv4-mapped IPv6 先按映射后的地址判断，避免 ::ffff:127.0.0.1 被误判为公网或未知 IPv6。
+  let ip = name;
+  if (ip.toLowerCase().startsWith('::ffff:')) ip = ip.slice(7);
+  if (ip === '::1' || /^127\./.test(ip)) return 'loopback';
+  if (/^(?:10\.|192\.168\.|172\.(?:1[6-9]|2\d|3[01])\.|100\.(?:6[4-9]|[7-9]\d|1(?:0\d|1\d|2[0-7]))\.)/.test(ip)) return 'lan';
+  if (/^(?:fe80:|f[cd][0-9a-f]{2}:)/i.test(ip) && ip.includes(':')) return 'lan';
+  // 其它 IPv6 字面量（含全球单播地址）一律按公网处理：旧逻辑把所有含冒号的 Host
+  // 都当 loopback，全球 IPv6 地址会绕过认证，属于 fail-open。
+  if (ip.includes(':')) return 'public';
+  if (ip.endsWith('.local') || !ip.includes('.')) return 'lan';
   return 'public';
 }
 
@@ -152,15 +250,22 @@ export function classifySource(addr) {
 
 const RANK = { loopback: 0, lan: 1, public: 2 };
 
-/** 策略用 Host：源地址等级高于 Host 声明时，用不可伪造的源地址替代。 */
+/**
+ * 策略用 Host：源地址等级高于 Host 声明时，用不可伪造的源地址替代。
+ * 公网入口只可能来自 cloudflared 的 loopback 回连；LAN/公网源声称公网域名
+ * 一律按真实源地址处理，避免用隧道域名绕过「局域网已关闭」等 LAN 策略。
+ */
 export function policyHost(req, host) {
   const actual = classifySource(req?.socket?.remoteAddress);
   if (!actual) return host;
   const claimed = classifyHost(host);
-  if (RANK[actual] <= RANK[claimed]) return host;
-  let addr = String(req.socket.remoteAddress);
-  if (addr.toLowerCase().startsWith('::ffff:')) addr = addr.slice(7);
-  return addr;
+  if (actual === 'loopback') return host;
+  if (claimed === 'public' || RANK[actual] > RANK[claimed]) {
+    let addr = String(req.socket.remoteAddress);
+    if (addr.toLowerCase().startsWith('::ffff:')) addr = addr.slice(7);
+    return addr;
+  }
+  return host;
 }
 
 export function isLoopbackHost(host) {
@@ -191,25 +296,32 @@ export function safeEqual(a, b) {
   return x.length === y.length && timingSafeEqual(x, y);
 }
 
-function sessionTokenValue(_pin, sessionKey, kind) {
-  // 会话只绑定进程密钥与访问类型，不绑定当前密码：
-  // 快速隧道启动时会自动轮换公网密码，若把密码算进 cookie，已打开的控制台会立刻掉登录态。
-  // 密码本身仍决定新设备能否登录；已登录会话相当于“记住登录”，与常见 Web 应用一致。
-  return createHash('sha256').update(`${sessionKey}:${kind}`).digest('hex');
+function sessionTokenValue(_pin, sessionKey, kind, epoch = 0) {
+  // 会话不直接绑定密码：快速隧道启动时会自动轮换公网密码，已登录控制台不应被踢下线。
+  // 但绑定凭据代数：服务启动/重置时系统会轮换密码并提升代数，旧会话立即失效。
+  return createHash('sha256').update(`${sessionKey}:${kind}:${epoch}`).digest('hex');
+}
+
+/** 用恒定时间比较用户提交的密码；用于登录表单与配对预校验。 */
+export function checkPin(pin, { host, settings }) {
+  const kind = classifyHost(host);
+  const expected = kind === 'public' ? settings.getPublicPin() : settings.getLanPin();
+  return safeEqual(String(pin ?? ''), expected);
 }
 
 /**
  * 访问判定。返回 { protected, token, ok, kind }。
  * ?token= 与 cookie 都支持；cookie 绑定进程 sessionKey，DSH 重启后自然失效。
  */
-export function checkAccess(req, { host, sessionKey, settings }) {
+export function checkAccess(req, { host, sessionKey, settings, requireAuth = false }) {
   const kind = classifyHost(host);
+  // 管理接口即使 LAN 密码验证关闭也必须先登录；本机 loopback 仍保持免密管理面。
   const protectedHost = kind === 'public'
-    || (kind === 'lan' && settings.lanAuthEnabled);
+    || (kind === 'lan' && (settings.lanAuthEnabled || requireAuth));
   const token = kind === 'public' ? settings.getPublicPin() : settings.getLanPin();
   if (!protectedHost) return { protected: false, token, ok: true, kind };
   const cookies = parseCookies(req.headers?.cookie);
-  const expected = sessionTokenValue(token, sessionKey, kind);
+  const expected = sessionTokenValue(token, sessionKey, kind, settings.getCredentialEpoch?.(kind) ?? 0);
   if (safeEqual(cookies[SESSION_COOKIE] ?? '', expected)) {
     return { protected: true, token, ok: true, kind };
   }
@@ -221,14 +333,46 @@ export function checkAccess(req, { host, sessionKey, settings }) {
   return { protected: true, token, ok: false, kind };
 }
 
-export function sessionCookie(pin, sessionKey, kind) {
-  return `${SESSION_COOKIE}=${sessionTokenValue(pin, sessionKey, kind)}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${COOKIE_MAX_AGE}`;
+export function sessionCookie(pin, sessionKey, kind, epoch = 0) {
+  return `${SESSION_COOKIE}=${sessionTokenValue(pin, sessionKey, kind, epoch)}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${COOKIE_MAX_AGE}`;
 }
 
-export function createRateLimiter({ windowMs = 60_000, maxFailures = 5, lockMs = 60_000, globalMax = 50, globalLockMs = 30_000 } = {}) {
+export function createRateLimiter({
+  windowMs = 60_000, maxFailures = 5, lockMs = 60_000,
+  globalMax = 50, globalLockMs = 30_000,
+  attackThreshold = 15, attackWindowMs = windowMs,
+  // 默认与 maxFailures 对齐：单 IP 被封禁时其计数正好达到攻击判定线，
+  // 再叠加同入口全局阈值，才能区分「普通封禁」与「分布式爆破」。
+  perIpAttackThreshold = 5,
+  onAttack = () => {},
+} = {}) {
   const failures = new Map();
   const locks = new Map();
+  const globalByKind = new Map();
+  const attackByKind = new Map();
   let global = { count: 0, start: 0, until: 0 };
+
+  function recordAttack(ip, kind) {
+    const now = Date.now();
+    let attack = attackByKind.get(kind);
+    if (!attack || now - attack.start > attackWindowMs) {
+      attack = { count: 0, start: now, fired: false };
+      attackByKind.set(kind, attack);
+    }
+    attack.count += 1;
+    const rec = failures.get(ip);
+    const perIp = rec && now - rec.start <= windowMs ? rec.count : 0;
+    const bucket = globalByKind.get(kind);
+    const globalCount = bucket && now - bucket.start <= attackWindowMs ? bucket.count : 0;
+    // 必须同时满足「单 IP 持续失败」和「同入口整体失败」，避免单个分布式来源成为 Kill Switch。
+    if (!attack.fired && perIp >= perIpAttackThreshold && globalCount >= attackThreshold) {
+      attack.fired = true;
+      try {
+        onAttack({ ip, kind, count: perIp, globalCount, windowMs: attackWindowMs });
+      } catch { /* 保护回调不能影响限速 */ }
+    }
+  }
+
   return {
     status(ip) {
       const now = Date.now();
@@ -237,7 +381,7 @@ export function createRateLimiter({ windowMs = 60_000, maxFailures = 5, lockMs =
       if (until > now) return { locked: true, retryAfter: Math.ceil((until - now) / 1000) };
       return { locked: false, retryAfter: 0 };
     },
-    record(ip) {
+    record(ip, kind = 'lan') {
       const now = Date.now();
       let rec = failures.get(ip);
       if (!rec || now - rec.start > windowMs) rec = { count: 0, start: now };
@@ -245,14 +389,51 @@ export function createRateLimiter({ windowMs = 60_000, maxFailures = 5, lockMs =
       failures.set(ip, rec);
       if (now - global.start > windowMs) global = { count: 0, start: now, until: global.until };
       global.count += 1;
+      let bucket = globalByKind.get(kind);
+      if (!bucket || now - bucket.start > attackWindowMs) {
+        bucket = { count: 0, start: now };
+        globalByKind.set(kind, bucket);
+      }
+      bucket.count += 1;
       if (rec.count >= maxFailures) locks.set(ip, now + lockMs);
       if (global.count >= globalMax) global.until = now + globalLockMs;
+      recordAttack(ip, kind);
       if (failures.size > 2000) {
         for (const [k, v] of failures) if (now - v.start > windowMs) failures.delete(k);
+      }
+      if (globalByKind.size > 32) {
+        for (const [k, v] of globalByKind) if (now - v.start > attackWindowMs) globalByKind.delete(k);
       }
     },
     clear(ip) { failures.delete(ip); locks.delete(ip); },
   };
+}
+
+/**
+ * 只对已知来源回显 ACAO：PWA 同源、APK 的 file://(Origin: null)、
+ * 本机调试 origin，以及非敏感探测接口所需的私网来源。绝不返回 '*'。
+ */
+export function corsHeaders(req, { host = '', sensitive = false } = {}) {
+  const origin = String(req.headers?.origin ?? '').trim();
+  const headers = { vary: 'Origin' };
+  if (!origin) return headers;
+  if (origin === 'null') return { ...headers, 'access-control-allow-origin': 'null' };
+  const normalized = origin.replace(/\/$/, '');
+  let url;
+  try { url = new URL(normalized); } catch { return headers; }
+  const localOrigins = new Set([
+    'capacitor://localhost', 'ionic://localhost',
+    'http://localhost', 'https://localhost',
+    'http://127.0.0.1', 'https://127.0.0.1',
+  ]);
+  const requestHost = hostName(host);
+  const sameHost = ['http:', 'https:'].includes(url.protocol) && url.hostname === requestHost;
+  let allowed = sameHost || localOrigins.has(normalized);
+  if (!sensitive) {
+    const originKind = classifyHost(url.hostname);
+    if (originKind === 'loopback' || originKind === 'lan' || url.hostname.endsWith('.local')) allowed = true;
+  }
+  return allowed ? { ...headers, 'access-control-allow-origin': normalized } : headers;
 }
 
 const PAGE_CSS = `
@@ -292,9 +473,21 @@ const PAGE_CSS = `
 
 const LINK_MARK = `<div class="mark"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M10 13a5 5 0 0 0 7.1.1l2-2a5 5 0 0 0-7.1-7.1l-1.1 1.1"/><path d="M14 11a5 5 0 0 0-7.1-.1l-2 2A5 5 0 0 0 12 20l1.1-1.1"/></svg></div>`;
 
+function cleanNext(value) {
+  let next = String(value ?? '/');
+  try {
+    const u = new URL(next, 'http://x');
+    if (u.searchParams.has('token')) {
+      u.searchParams.delete('token');
+      next = `${u.pathname}${u.search}${u.hash}`;
+    }
+  } catch { /* ignore */ }
+  return (/^\/(?!\/)/.test(next) && !next.includes('\\')) ? next : '/';
+}
+
 export function loginPageHtml({ isPublic = false, error = '', retryAfter = 0, next = '/' } = {}) {
   const where = isPublic ? '公网地址' : '局域网地址';
-  const safeNext = (/^\/(?!\/)/.test(String(next)) && !String(next).includes('\\')) ? String(next) : '/';
+  const safeNext = cleanNext(next);
   const nextField = `<input type="hidden" name="next" value="${safeNext.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;')}">`;
   const err = error === 'locked'
     ? `尝试次数过多，请 ${retryAfter} 秒后重试。`
@@ -306,7 +499,7 @@ export function loginPageHtml({ isPublic = false, error = '', retryAfter = 0, ne
   <form method="post" action="/dsh-link-login">
     ${nextField}
     <label for="token">访问密码</label>
-    <input id="token" name="token" type="password" minlength="8" maxlength="64" autocomplete="off" autocapitalize="none" spellcheck="false" autofocus required placeholder="••••••••">
+    <input id="token" name="token" type="password" minlength="8" maxlength="64" autocomplete="current-password" autocapitalize="off" spellcheck="false" autofocus required placeholder="字母 + 数字 + 符号">
     <button type="submit">连接电脑</button>
   </form>
   <div class="note"><span class="dot"></span>会话数据始终留在电脑端，手机只进行实时查看与操作</div>

@@ -23,13 +23,12 @@ export async function runCli(argv = process.argv.slice(2)) {
     port: args.port ? Number(args.port) : undefined,
     dshPort: args['dsh-port'] ? Number(args['dsh-port']) : 3080,
     host: args.host || '0.0.0.0',
-    launchToken: () => String(args.token || ''),
+    // 启动 token 只从环境变量读取，避免出现在进程参数中被本机其他用户看到。
+    launchToken: () => String(process.env.DSH_LAUNCH_TOKEN || ''),
     desktop: !!args.desktop,
     log: (msg) => console.log(`[dsh-link] ${msg}`),
   });
 
-  if (args.pin) service.settings.setPin('public', args.pin);
-  if (args['lan-pin']) service.settings.setPin('lan', args['lan-pin']);
   if (args['no-lan-auth']) service.settings.setLanAuthEnabled(false);
   if (args['no-lan']) service.settings.setLanEnabled(false);
   if (args['tunnel-mode']) service.settings.setTunnelMode(args['tunnel-mode']);
@@ -47,8 +46,9 @@ export async function runCli(argv = process.argv.slice(2)) {
   console.log(`  网关地址: http://127.0.0.1:${s.proxyPort}`);
   console.log(`  控制台:   http://127.0.0.1:${s.proxyPort}/dsh-link/admin`);
   console.log(`  局域网:   ${s.lanUrl || '未检测到'}`);
-  console.log(`  局域网密码: ${s.lanPin}`);
-  console.log(`  公网密码:   ${s.publicPin}`);
+  // 密码只在控制台完整展示，终端日志（可能被重定向到文件）只提示已生成。
+  console.log(`  局域网密码: 已自动生成，请在控制台查看`);
+  console.log(`  公网密码:   已自动生成，请在控制台查看`);
   if (s.tunnel.url) console.log(`  公网地址:   ${s.publicUrl}`);
   console.log('');
   console.log('手机扫码请用控制台页面；按 Ctrl+C 停止。');

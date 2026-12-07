@@ -6,8 +6,13 @@ import { networkInterfaces } from 'node:os';
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 
-import { createSettings, classifyHost, classifySource, policyHost, checkAccess, sessionCookie, randomSessionKey } from '../src/core.js';
-import { createDshLinkService, LINK_ENDPOINTS } from '../src/service.js';
+import { createSettings, classifyHost, classifySource, policyHost, checkAccess, checkPin, createRateLimiter, sessionCookie, randomSessionKey, newPin, PIN_RE } from '../src/core.js';
+import { createDshLinkService as createServiceRaw, LINK_ENDPOINTS } from '../src/service.js';
+
+// 测试默认保持密码稳定、避免攻击自动停服干扰；需要验证新行为时显式覆盖。
+function createDshLinkService(opts) {
+  return createServiceRaw({ rotateOnStart: false, securityAutoStop: false, ...opts });
+}
 
 // 所有测试临时目录都留在工作区，不写 C 盘。
 const TMP_ROOT = join(process.cwd(), '.cache', 'tmp');
@@ -55,6 +60,10 @@ test('host/source classification is fail-closed', () => {
   assert.equal(classifySource('8.8.8.8'), 'public');
   const req = { socket: { remoteAddress: '8.8.8.8' }, headers: { host: '127.0.0.1:3082' } };
   assert.equal(policyHost(req, '127.0.0.1:3082'), '8.8.8.8');
+  // LAN 源伪称公网隧道域名时，必须按真实 LAN 源处理，不能绕过局域网开关。
+  const spoof = { socket: { remoteAddress: '192.168.1.23' }, headers: { host: 'demo.trycloudflare.com' } };
+  assert.equal(policyHost(spoof, 'demo.trycloudflare.com'), '192.168.1.23');
+  assert.equal(classifyHost(policyHost(spoof, 'demo.trycloudflare.com')), 'lan');
 });
 
 test('gateway proxies DSH web and enforces PIN auth', async () => {
@@ -71,14 +80,18 @@ test('gateway proxies DSH web and enforces PIN auth', async () => {
   try {
     const health = await fetch(`http://127.0.0.1:${port}/dsh-link/health`);
     assert.equal(health.status, 200);
-    assert.equal(health.headers.get('access-control-allow-origin'), '*');
+    assert.equal(health.headers.get('access-control-allow-origin'), null, 'no wildcard CORS');
+    const appProbe = await fetch(`http://127.0.0.1:${port}/dsh-link/health`, { headers: { origin: 'null' } });
+    assert.equal(appProbe.headers.get('access-control-allow-origin'), 'null', 'APK file origin must be allowed');
+    const evilProbe = await fetch(`http://127.0.0.1:${port}/dsh-link/health`, { headers: { origin: 'https://evil.example' } });
+    assert.equal(evilProbe.headers.get('access-control-allow-origin'), null, 'unknown origin must be blocked');
 
     const lanHost = `192.168.1.8:${port}`;
     const login = await rawRequest(port, '/', { host: lanHost });
     assert.equal(login.status, 401);
     assert.match(login.text(), /访问密码/);
 
-    const authed = await rawRequest(port, `/?token=${pin}`, { host: lanHost });
+    const authed = await rawRequest(port, `/?token=${encodeURIComponent(pin)}`, { host: lanHost });
     assert.equal(authed.status, 200);
     const html = authed.text();
     assert.match(html, /dsh-link-compat/);
@@ -162,8 +175,12 @@ test('LAN-disabled gateway hides local APIs from LAN but keeps loopback/tunnel h
     assert.equal(authedAdmin.status, 200);
     assert.match(authedAdmin.text(), /开启局域网/);
 
-    const tunnel = await rawRequest(port, '/dsh-link/health', { host: 'demo.trycloudflare.com' });
+    // 只有配置过的隧道域名才被当作公网入口；LAN 开关不应影响它。
+    settings.setTunnelConfig({ mode: 'named', hostname: 'demo.example.com' });
+    const tunnel = await rawRequest(port, '/dsh-link/health', { host: 'demo.example.com' });
     assert.equal(tunnel.status, 200, 'tunnel health must not be affected by LAN switch');
+    const unknown = await rawRequest(port, '/dsh-link/health', { host: 'random.trycloudflare.com' });
+    assert.equal(unknown.status, 403, 'unconfigured public hosts must be rejected');
     const pwa = await rawRequest(port, '/app/');
     assert.equal(pwa.status, 200, 'PWA shell stays reachable for pairing');
   } finally {
@@ -201,7 +218,7 @@ test('LAN token keeps upstream auth cookie and relaxes its SameSite for WebView 
   await service.start();
   try {
     const lanHost = `192.168.1.9:${port}`;
-    const res = await rawRequest(port, `/?token=${pin}`, { host: lanHost });
+    const res = await rawRequest(port, `/?token=${encodeURIComponent(pin)}`, { host: lanHost });
     assert.equal(res.status, 303);
     const cookies = res.headers['set-cookie'];
     assert.ok(Array.isArray(cookies), 'expected both gateway and upstream cookies');
@@ -220,7 +237,7 @@ test('access check accepts URL token and rejects wrong one', () => {
   const home = testHome('dsh-link-test-');
   const settings = createSettings(home);
   const pin = settings.getLanPin();
-  const req = { url: `/?token=${pin}`, headers: { host: '192.168.1.8:3082' }, socket: { remoteAddress: '192.168.1.8' } };
+  const req = { url: `/?token=${encodeURIComponent(pin)}`, headers: { host: '192.168.1.8:3082' }, socket: { remoteAddress: '192.168.1.8' } };
   const ok = checkAccess(req, { host: '192.168.1.8:3082', sessionKey: 'k', settings });
   assert.equal(ok.ok, true);
   const badReq = { ...req, url: '/?token=00000000' };
@@ -253,8 +270,8 @@ test('admin console hides credentials and QR until each connection is enabled', 
   const mock = await mockDsh(dshPort);
   const settings = createSettings(home);
   settings.setLanEnabled(false);
-  settings.setPin('lan', 'LANOFF123');
-  settings.setPin('public', 'PUBOFF123');
+  const lanPin = settings.getLanPin();
+  const publicPin = settings.getPublicPin();
   const service = createDshLinkService({
     home, port, dshPort, settings,
     sessionKey: randomSessionKey(), host: '127.0.0.1', log: () => {},
@@ -266,16 +283,16 @@ test('admin console hides credentials and QR until each connection is enabled', 
     assert.equal(page.status, 200);
     assert.match(html, /局域网未开启/);
     assert.match(html, /公网未开启/);
-    assert.doesNotMatch(html, /LANOFF123/);
-    assert.doesNotMatch(html, /PUBOFF123/);
+    assert.ok(!html.includes(lanPin));
+    assert.ok(!html.includes(publicPin));
     assert.doesNotMatch(html, /data:image\/png/);
     assert.doesNotMatch(html, /复制地址/);
 
     await service.rpcHandler(LINK_ENDPOINTS.lanSetEnabled, { on: true });
     const enabled = (await rawRequest(port, '/dsh-link/admin')).text();
-    assert.match(enabled, /LANOFF123/);
+    assert.ok(enabled.includes(lanPin));
     assert.match(enabled, /复制地址/);
-    assert.doesNotMatch(enabled, /PUBOFF123/);
+    assert.ok(!enabled.includes(publicPin));
   } finally {
     await service.dispose();
     await new Promise((resolve) => mock.close(resolve));
@@ -304,7 +321,7 @@ test('admin console needs a PIN from LAN hosts and login can return to it', asyn
       host: lanHost,
       method: 'POST',
       headers: { 'content-type': 'application/x-www-form-urlencoded' },
-      body: `token=${pin}&next=%2Fdsh-link%2Fadmin`,
+      body: `token=${encodeURIComponent(pin)}&next=%2Fdsh-link%2Fadmin`,
     });
     assert.equal(login.status, 302);
     assert.equal(login.headers.location, '/dsh-link/admin');
@@ -461,7 +478,8 @@ test('desktop direct mode signs upstream DSH cookie and follows live process por
 
     const upstream = await rawRequest(port, '/dsh-link/upstream');
     assert.equal(upstream.status, 200);
-    assert.equal(JSON.parse(upstream.text()).mode, 'desktop');
+    // 探测接口不应泄露上游端口或同步模式。
+    assert.deepEqual(Object.keys(JSON.parse(upstream.text())).sort(), ['ok']);
 
     // 模拟桌面 DSH 重启换了端口：下一次请求应跟随新端口。
     const movedPort = desktopPort + 1;
@@ -489,3 +507,463 @@ test('desktop direct mode signs upstream DSH cookie and follows live process por
     rmSync(home, { recursive: true, force: true });
   }
 });
+
+test('generated PIN uses mixed case, digits and symbols; tunnel rotation keeps sessions', () => {
+  const home = testHome('dsh-link-pin-');
+  const settings = createSettings(home);
+  const sessionKey = randomSessionKey();
+  const host = 'demo.example.com';
+  const pin = settings.getPublicPin();
+  assert.equal(pin.length, 20);
+  assert.ok(PIN_RE.test(pin));
+  assert.match(pin, /[A-Z]/);
+  assert.match(pin, /[a-z]/);
+  assert.match(pin, /[0-9]/);
+  assert.match(pin, /[!@#$%^&*_\-+=.]/);
+  assert.equal(checkPin(pin, { host, settings }), true);
+  assert.equal(checkPin(`${pin}x`, { host, settings }), false);
+
+  const epoch = settings.getCredentialEpoch('public');
+  const oldCookie = sessionCookie(pin, sessionKey, 'public', epoch).split(';')[0];
+  // 隧道自动轮换不能把已登录控制台踢下线。
+  const rotated = settings.rotatePublicPin();
+  assert.notEqual(rotated, pin);
+  assert.equal(settings.getCredentialEpoch('public'), epoch);
+  assert.equal(checkAccess({ url: '/', headers: { host, cookie: oldCookie } }, { host, sessionKey, settings }).ok, true);
+  rmSync(home, { recursive: true, force: true });
+});
+
+test('every start rotates both PINs and manual password endpoints are gone', async () => {
+  const home = testHome('dsh-link-autopin-');
+  const settings = createSettings(home);
+  const before = { lan: settings.getLanPin(), public: settings.getPublicPin() };
+  const service = createDshLinkService({
+    home, port: 13320, dshPort: 13321, settings,
+    sessionKey: randomSessionKey(), host: '127.0.0.1', log: () => {},
+    rotateOnStart: true,
+  });
+  await service.start();
+  try {
+    const status = await service.rpcHandler(LINK_ENDPOINTS.status);
+    assert.notEqual(status.value.lanPin, before.lan);
+    assert.notEqual(status.value.publicPin, before.public);
+    assert.match(status.value.lanPin, /[!@#$%^&*_\-+=.]/);
+    assert.match(status.value.publicPin, /[!@#$%^&*_\-+=.]/);
+    for (const endpoint of ['pin.set', 'pin.generate', 'pin.lanRefresh']) {
+      const res = await service.rpcHandler(endpoint, { which: 'public', value: 'whatever1', on: true });
+      assert.equal(res.ok, false, `${endpoint} must be removed`);
+    }
+    const admin = await rawRequest(13320, '/dsh-link/admin');
+    const html = admin.text();
+    assert.ok(!html.includes('customPin'));
+    assert.ok(!html.includes('pin.set'));
+    assert.match(html, /系统每次启动时自动生成/);
+  } finally {
+    await service.dispose();
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('pairing verifies the PIN before saving; upstream never sees it and CSP stays enforced', async () => {
+  const home = testHome('dsh-link-verify-');
+  const port = 13300;
+  const dshPort = 13301;
+  const upstreamUrls = [];
+  const mock = createServer((req, res) => {
+    upstreamUrls.push(req.url);
+    res.writeHead(200, {
+      'content-type': 'text/html; charset=utf-8',
+      'content-security-policy': "default-src 'self'; script-src 'self'",
+      'x-frame-options': 'SAMEORIGIN',
+    });
+    res.end('<!doctype html><html><head></head><body>mock</body></html>');
+  });
+  await new Promise((resolve) => mock.listen(dshPort, '127.0.0.1', resolve));
+  const settings = createSettings(home);
+  settings.setLanAuthEnabled(true);
+  const pin = settings.getLanPin();
+  const service = createDshLinkService({
+    home, port, dshPort, settings, sessionKey: randomSessionKey(),
+    host: '127.0.0.1', log: () => {},
+  });
+  await service.start();
+  try {
+    const lanHost = `192.168.1.20:${port}`;
+    const form = (token, origin = 'null') => ({
+      host: lanHost,
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded', origin },
+      body: `token=${encodeURIComponent(token)}`,
+    });
+    const wrong = await rawRequest(port, '/dsh-link/verify', form(`${pin}x`));
+    assert.equal(wrong.status, 401);
+    assert.equal(JSON.parse(wrong.text()).ok, false);
+    const correct = await rawRequest(port, '/dsh-link/verify', form(pin));
+    assert.equal(correct.status, 200);
+    assert.equal(JSON.parse(correct.text()).ok, true);
+    assert.equal(correct.headers['access-control-allow-origin'], 'null');
+    const evil = await rawRequest(port, '/dsh-link/verify', form(pin, 'https://evil.example'));
+    assert.equal(evil.headers['access-control-allow-origin'], undefined);
+
+    const authed = await rawRequest(port, `/?token=${encodeURIComponent(pin)}&from=phone`, { host: lanHost });
+    assert.equal(authed.status, 200);
+    assert.ok(upstreamUrls.length > 0);
+    assert.ok(upstreamUrls.every((url) => !/([?&])token=/.test(url)), `PIN leaked upstream: ${upstreamUrls.join(',')}`);
+    const csp = String(authed.headers['content-security-policy'] || '');
+    assert.match(csp, /script-src[^;]*'nonce-[^']+'/, 'CSP must be relaxed with a nonce, not deleted');
+    assert.match(authed.text(), /<script nonce="[^"]+" data-dsh-link-compat/);
+    assert.equal(authed.headers['x-frame-options'], 'SAMEORIGIN', 'XFO should be preserved');
+  } finally {
+    await service.dispose();
+    mock.close();
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('WebSocket handshake guesses are rate-limited like the login form', async () => {
+  const ip = lanIp();
+  if (!ip) return;
+  const home = testHome('dsh-link-ws-limit-');
+  const port = 13310;
+  const settings = createSettings(home);
+  settings.setLanAuthEnabled(true);
+  const service = createDshLinkService({
+    home, port, dshPort: 13311, settings,
+    sessionKey: randomSessionKey(), host: '0.0.0.0', log: () => {},
+  });
+  await service.start();
+  const handshake = (path) => new Promise((resolve, reject) => {
+    const socket = createConnection({ host: ip, port });
+    let data = '';
+    const timer = setTimeout(() => { socket.destroy(); reject(new Error('handshake timeout')); }, 3000);
+    socket.on('connect', () => socket.write(
+      `GET ${path} HTTP/1.1\r\nHost: ${ip}:${port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n`
+      + 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n',
+    ));
+    socket.on('data', (chunk) => {
+      data += chunk.toString();
+      if (data.includes('\r\n\r\n')) { clearTimeout(timer); socket.destroy(); resolve(data); }
+    });
+    socket.on('error', (err) => { clearTimeout(timer); reject(err); });
+  });
+  try {
+    let last = '';
+    for (let i = 0; i < 6; i += 1) last = await handshake('/?token=wrong1234567');
+    assert.match(last, /^HTTP\/1\.1 429\b/, 'repeated bad WS tokens must be locked out');
+  } finally {
+    await service.dispose();
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('LAN guesses only ban the source IP; gateway stays online', async () => {
+  const ip = lanIp();
+  if (!ip) return;
+  const home = testHome('dsh-link-lan-attack-');
+  const port = 13330;
+  const settings = createSettings(home);
+  settings.setLanAuthEnabled(true);
+  const beforePin = settings.getLanPin();
+  const attacks = [];
+  const service = createDshLinkService({
+    home, port, dshPort: 13331, settings,
+    sessionKey: randomSessionKey(), host: ip, log: () => {},
+    securityAutoStop: true,
+    rateLimit: {
+      attackThreshold: 2, perIpAttackThreshold: 2, maxFailures: 10, windowMs: 60_000,
+      onAttack: (info) => { attacks.push(info); },
+    },
+  });
+  await service.start();
+  try {
+    const login = {
+      host: `${ip}:${port}`, target: ip, method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: 'token=WrongWrongWrong123',
+    };
+    for (let i = 0; i < 2; i += 1) await rawRequest(port, '/dsh-link-login', login);
+    assert.equal(attacks.length, 1, 'attack detector must fire once');
+    assert.equal(attacks[0].kind, 'lan');
+    assert.equal(service.proxyRunning, true, 'LAN attack must not kill the gateway');
+    assert.equal(settings.getLanPin(), beforePin);
+    assert.equal(settings.getSecurityLock(), null, 'LAN attack must not lock public entry');
+  } finally {
+    await service.dispose();
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('public guesses isolate the tunnel only and next start rotates all PINs', async () => {
+  const home = testHome('dsh-link-public-attack-');
+  const port = 13340;
+  const dshPort = 13341;
+  const mock = await mockDsh(dshPort);
+  const settings = createSettings(home);
+  settings.setTunnelConfig({ mode: 'named', hostname: 'demo.example.com' });
+  settings.setLanAuthEnabled(true);
+  const before = { lan: settings.getLanPin(), public: settings.getPublicPin() };
+  const attacks = [];
+  const service = createDshLinkService({
+    home, port, dshPort, settings,
+    sessionKey: randomSessionKey(), host: '127.0.0.1', log: () => {},
+    securityAutoStop: true,
+    rateLimit: {
+      attackThreshold: 2, perIpAttackThreshold: 2, maxFailures: 10, windowMs: 60_000,
+      onAttack: (info) => { attacks.push(info); },
+    },
+  });
+  await service.start();
+  try {
+    const login = {
+      host: `demo.example.com:${port}`, target: '127.0.0.1', method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: 'token=WrongWrongWrong123',
+    };
+    for (let i = 0; i < 2; i += 1) await rawRequest(port, '/dsh-link-login', login);
+    assert.equal(attacks.length, 1, 'attack detector must fire once');
+    assert.equal(attacks[0].kind, 'public');
+    for (let i = 0; i < 40 && settings.getPublicPin() === before.public; i += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    assert.equal(service.proxyRunning, true, 'public attack must not kill the local console');
+    assert.notEqual(settings.getPublicPin(), before.public, 'public PIN rotates immediately');
+    assert.equal(settings.getLanPin(), before.lan, 'LAN PIN stays unchanged');
+    assert.equal(settings.getSecurityLock()?.scope, 'public');
+  } finally {
+    await service.dispose();
+  }
+
+  const next = createDshLinkService({
+    home, port, dshPort, settings,
+    sessionKey: randomSessionKey(), host: '127.0.0.1', log: () => {},
+    rotateOnStart: true,
+  });
+  await next.start();
+  try {
+    assert.notEqual(settings.getLanPin(), before.lan, 'next start must rotate PINs');
+    assert.notEqual(settings.getPublicPin(), before.public);
+    assert.equal(settings.getSecurityLock(), null, 'pending lock must be consumed');
+    assert.ok(settings.getLastSecurityLock(), 'last lock stays for audit display');
+  } finally {
+    await next.dispose();
+    mock.close();
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('admin console always authenticates on LAN and hides secrets when LAN auth is off', async () => {
+  const home = testHome('dsh-link-admin-lanoff-');
+  const port = 13350;
+  const settings = createSettings(home);
+  settings.setLanAuthEnabled(false);
+  const pin = settings.getLanPin();
+  const publicPin = settings.getPublicPin();
+  const service = createDshLinkService({
+    home, port, dshPort: 13351, settings,
+    sessionKey: randomSessionKey(), host: '127.0.0.1', log: () => {},
+  });
+  await service.start();
+  try {
+    const lanHost = `192.168.1.99:${port}`;
+    const guest = await rawRequest(port, '/dsh-link/admin', { host: lanHost });
+    assert.equal(guest.status, 401, 'management page needs a PIN even when LAN auth is off');
+    const status = await rawRequest(port, '/dsh-link/status', { host: lanHost });
+    assert.equal(status.status, 401);
+
+    const login = await rawRequest(port, '/dsh-link-login', {
+      host: lanHost,
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: `token=${encodeURIComponent(pin)}&next=%2Fdsh-link%2Fadmin`,
+    });
+    assert.equal(login.status, 302);
+    const cookie = (Array.isArray(login.headers['set-cookie']) ? login.headers['set-cookie'] : [login.headers['set-cookie']])
+      .find((x) => x && x.includes('dsh_link_session='));
+    const authed = await rawRequest(port, '/dsh-link/admin', {
+      host: lanHost, headers: { cookie: cookie.split(';')[0] },
+    });
+    assert.equal(authed.status, 200);
+    assert.ok(!authed.text().includes(pin));
+    assert.ok(!authed.text().includes(publicPin));
+    // LAN 来源即使已登录也拿不到局域网密码，只显示“本机可见”提示。
+    assert.match(authed.text(), /局域网密码与二维码仅在本机控制台可见/);
+  } finally {
+    await service.dispose();
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('LAN password is local-only across admin, status, RPC and plugin RPC', async () => {
+  const home = testHome('dsh-link-local-only-');
+  const port = 13360;
+  const dshPort = 13361;
+  const mock = await mockDsh(dshPort);
+  const settings = createSettings(home);
+  settings.setLanAuthEnabled(true);
+  const lanPin = settings.getLanPin();
+  const publicPin = settings.getPublicPin();
+  const service = createDshLinkService({
+    home, port, dshPort, settings,
+    sessionKey: randomSessionKey(), host: '127.0.0.1', log: () => {},
+  });
+  await service.start();
+  const lanHost = `192.168.1.77:${port}`;
+  try {
+    const login = await rawRequest(port, '/dsh-link-login', {
+      host: lanHost,
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: `token=${encodeURIComponent(lanPin)}`,
+    });
+    const cookie = (Array.isArray(login.headers['set-cookie']) ? login.headers['set-cookie'] : [login.headers['set-cookie']])
+      .find((x) => x && x.includes('dsh_link_session=')).split(';')[0];
+
+    const admin = await rawRequest(port, '/dsh-link/admin', { host: lanHost, headers: { cookie } });
+    assert.equal(admin.status, 200);
+    assert.ok(!admin.text().includes(lanPin), 'LAN console must not contain the LAN PIN');
+    assert.match(admin.text(), /局域网密码与二维码仅在本机控制台可见/);
+
+    const status = await rawRequest(port, '/dsh-link/status', { host: lanHost, headers: { cookie } });
+    assert.equal(status.status, 200);
+    const remote = JSON.parse(status.text());
+    assert.equal(remote.lanPin, '');
+    assert.equal(remote.lanUrl, null);
+    assert.equal(remote.lanQr, null);
+    assert.equal(remote.lanAddresses.length > 0, true, 'addresses stay for diagnostics');
+
+    const rpc = await rawRequest(port, '/dsh-link/rpc', {
+      host: lanHost, headers: { cookie, 'content-type': 'application/json' }, method: 'POST',
+      body: JSON.stringify({ rpcId: '1', method: LINK_ENDPOINTS.status, payload: {} }),
+    });
+    const rpcValue = JSON.parse(rpc.text()).result.value;
+    assert.equal(rpcValue.lanPin, '');
+    assert.equal(rpcValue.publicPin, publicPin, 'public PIN keeps its existing source-based rule');
+
+    // 插件 RPC 在 DSH Web 进程里，只能靠网关写入的来源头区分本机与网络端。
+    const pluginRemote = await service.rpcHandler(LINK_ENDPOINTS.status, {}, {
+      kind: 'public', sensitive: true, lanLocal: false,
+    });
+    assert.equal(pluginRemote.value.lanPin, '');
+    const pluginLocal = await service.rpcHandler(LINK_ENDPOINTS.status, {}, {
+      kind: 'loopback', sensitive: true, lanLocal: true,
+    });
+    assert.equal(pluginLocal.value.lanPin, lanPin);
+
+    const local = await rawRequest(port, '/dsh-link/admin');
+    assert.equal(local.status, 200);
+    assert.ok(local.text().includes(lanPin), 'loopback console still shows the LAN PIN');
+    const localStatus = JSON.parse((await rawRequest(port, '/dsh-link/status')).text());
+    assert.equal(localStatus.lanPin, lanPin);
+  } finally {
+    await service.dispose();
+    await new Promise((resolve) => mock.close(resolve));
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('gateway forwards the real client kind to the DSH Web plugin', async () => {
+  const home = testHome('dsh-link-kind-header-');
+  const port = 13370;
+  const dshPort = 13371;
+  const seen = [];
+  const mock = createServer((req, res) => {
+    seen.push(String(req.headers['x-dsh-link-client-kind'] || ''));
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+    res.end('<!doctype html><html><body>mock</body></html>');
+  });
+  await new Promise((resolve) => mock.listen(dshPort, '127.0.0.1', resolve));
+  const settings = createSettings(home);
+  settings.setLanAuthEnabled(true);
+  const pin = settings.getLanPin();
+  const service = createDshLinkService({
+    home, port, dshPort, settings,
+    sessionKey: randomSessionKey(), host: '127.0.0.1', log: () => {},
+  });
+  await service.start();
+  try {
+    const lanHost = `192.168.1.88:${port}`;
+    await rawRequest(port, '/', {
+      host: lanHost,
+      headers: { cookie: `dsh_link_session=${sessionCookie(pin, service.sessionKey, 'lan', settings.getCredentialEpoch('lan')).split('=')[1].split(';')[0]}` },
+    });
+    assert.ok(seen.includes('lan'), `upstream must receive lan, got ${JSON.stringify(seen)}`);
+    await rawRequest(port, '/');
+    assert.ok(seen.includes('loopback'), `upstream must receive loopback, got ${JSON.stringify(seen)}`);
+    // LAN 客户端伪造 loopback 来源头也必须被网关覆盖成真实来源。
+    const remoteCookie = (await rawRequest(port, '/dsh-link-login', {
+      host: lanHost,
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: `token=${encodeURIComponent(pin)}`,
+    })).headers['set-cookie'].find((x) => x.includes('dsh_link_session=')).split(';')[0];
+    await rawRequest(port, '/', {
+      host: lanHost,
+      headers: { cookie: remoteCookie, 'x-dsh-link-client-kind': 'loopback' },
+    });
+    assert.equal(seen[seen.length - 1], 'lan', 'spoofed source header must be overwritten');
+  } finally {
+    await service.dispose();
+    mock.close();
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+
+test('unknown IPv6 hosts fail closed and IPv4-mapped loopback stays trusted', () => {
+  assert.equal(classifyHost('[2606:4700::1111]:3082'), 'public');
+  assert.equal(classifyHost('[2001:db8::1]'), 'public');
+  assert.equal(classifyHost('::1'), 'loopback');
+  assert.equal(classifyHost('[::1]:3082'), 'loopback');
+  assert.equal(classifyHost('::ffff:127.0.0.1'), 'loopback');
+  assert.equal(classifyHost('::ffff:192.168.1.2'), 'lan');
+  assert.equal(classifyHost('[fe80::1]:3082'), 'lan');
+  // 公网地址等级高于 Host 声明时，用不可伪造的源地址替代，且替代后仍是公网。
+  const req = { socket: { remoteAddress: '2001:db8::5' }, headers: { host: '127.0.0.1:3082' } };
+  assert.equal(classifyHost(policyHost(req, '127.0.0.1:3082')), 'public');
+});
+
+test('attack counters are isolated per entry point', () => {
+  const seen = [];
+  const limiter = createRateLimiter({
+    attackThreshold: 15, perIpAttackThreshold: 5, maxFailures: 100,
+    onAttack: (info) => seen.push(info.kind),
+  });
+  for (let i = 0; i < 6; i += 1) limiter.record('10.0.0.1', 'lan');
+  assert.equal(seen.length, 0, 'single LAN IP below the global threshold is just a normal ban');
+  for (let i = 0; i < 15; i += 1) limiter.record(`203.0.113.${i + 1}`, 'public');
+  for (let i = 0; i < 5; i += 1) limiter.record('203.0.113.99', 'public');
+  assert.ok(seen.includes('public'));
+  assert.ok(!seen.includes('lan'));
+});
+
+test('status withholds the public address along with credentials when sensitive is off', async () => {
+  const home = testHome('dsh-link-redact-');
+  const port = 13390;
+  const dshPort = 13391;
+  const mock = await mockDsh(dshPort);
+  const settings = createSettings(home);
+  settings.setLanAuthEnabled(false);
+  const service = createDshLinkService({
+    home, port, dshPort, settings,
+    sessionKey: randomSessionKey(), host: '127.0.0.1', log: () => {},
+  });
+  const originalStatus = service.tunnel.status.bind(service.tunnel);
+  service.tunnel.status = () => ({ ...originalStatus(), phase: 'running', url: 'https://demo.trycloudflare.com/' });
+  await service.start();
+  try {
+    const full = await service.status(true, true, true);
+    assert.equal(full.publicUrl, 'https://demo.trycloudflare.com/');
+    const hidden = await service.status(true, false, false);
+    assert.equal(hidden.publicUrl, null);
+    assert.equal(hidden.tunnel.url, null);
+    assert.equal(hidden.tunnel.phase, 'running', 'polling still needs the phase');
+    assert.equal(hidden.publicPin, '');
+    assert.equal(hidden.lanPin, '');
+  } finally {
+    service.tunnel.status = originalStatus;
+    await service.dispose();
+    await new Promise((resolve) => mock.close(resolve));
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+

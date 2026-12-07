@@ -106,8 +106,7 @@ function startGateway(token) {
     '--home', env.DSH_HOME,
     '--port', String(port),
     '--dsh-port', String(dshPort),
-    '--token', token,
-  ], { env, cwd: root, stdio: 'inherit' });
+  ], { env: { ...env, DSH_LAUNCH_TOKEN: token }, cwd: root, stdio: 'inherit' });
   gateway.on('exit', (code, signal) => {
     clearTimeout(browserTimer);
     if (shuttingDown) return;
