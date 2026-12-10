@@ -168,3 +168,32 @@ test('stopping during startup cancels a pending tunnel start', async () => {
     rmSync(home, { recursive: true, force: true });
   }
 });
+
+test('named tunnel token travels by environment, never by process arguments', async () => {
+  const { home, settings } = makeSettings();
+  settings.setTunnelConfig({ mode: 'named', hostname: 'demo.example.com', token: 'secret-token-value' });
+  const child = fakeChild(4444);
+  let captured = null;
+  const manager = createTunnelManager({
+    port: 13284,
+    settings,
+    spawnProcess: (binary, args, options) => {
+      captured = { binary, args, options };
+      return child;
+    },
+    log: () => {},
+    onReady: () => {},
+  });
+  try {
+    await manager.start({ mode: 'named', wait: false });
+    await sleep(20);
+    assert.ok(captured, 'tunnel process must be started');
+    assert.ok(!captured.args.includes('secret-token-value'));
+    assert.ok(!captured.args.includes('--token'));
+    assert.equal(captured.options.env.TUNNEL_TOKEN, 'secret-token-value');
+  } finally {
+    await manager.stop();
+    await manager.dispose();
+    rmSync(home, { recursive: true, force: true });
+  }
+});

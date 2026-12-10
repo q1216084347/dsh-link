@@ -372,6 +372,8 @@ async function verifyAndSave(hostInput, pinInput) {
 function show(id) {
   for (const name of ['home', 'addForm', 'scanView']) $(name).classList.toggle('hidden', name !== id);
   if (id === 'home') {
+    // 回首页时强制撤掉连接遮罩，避免残留的全层挡住所有按钮。
+    hideConnecting();
     render();
     startStatusPolling();
   } else {

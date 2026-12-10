@@ -28,6 +28,15 @@ function esc(value) {
   })[c]);
 }
 
+/** 内联 <script> 里的 JSON 字面量：同时转义 HTML 结束标签与属性引号，避免注入。 */
+function js(value) {
+  return JSON.stringify(value ?? null)
+    .replace(/</g, '\\u003c')
+    .replace(/>/g, '\\u003e')
+    .replace(/&/g, '\\u0026')
+    .replace(/'/g, '\\u0027');
+}
+
 /** 只做本机 TCP 探测，不读业务数据，用来判断桌面 DSH Web 是否可代理。 */
 function probeUpstream(port, timeoutMs = 900) {
   return new Promise((resolve) => {
@@ -528,8 +537,8 @@ function adminHtml(s, sensitive = true, lanLocal = true) {
     ? `<div class="qr"><img src="${src}" alt="${alt}"></div>`
     : '<div class="qr empty">二维码不可用</div>';
   const pill = (on, label) => `<span class="pill ${on ? 'on' : 'off'}"><i></i>${label}</span>`;
-  const post = (name, body) => `act(${JSON.stringify(name)}, ${JSON.stringify(body)})`;
-  const ask = (msg, name, body) => `ask(${JSON.stringify(msg)}, ${JSON.stringify(name)}, ${JSON.stringify(body)})`;
+  const post = (name, body) => `act(${js(name)}, ${js(body)})`;
+  const ask = (msg, name, body) => `ask(${js(msg)}, ${js(name)}, ${js(body)})`;
   const addresses = s.lanAddresses.length ? s.lanAddresses.map((x) => `<code>${esc(typeof x === 'string' ? x : x.address)}</code>`).join(' ') : '<span class="muted">未检测到局域网地址</span>';
   const tunnelPhase = String(s.tunnel?.phase || 'stopped');
   const phaseText = {
@@ -602,9 +611,9 @@ function adminHtml(s, sensitive = true, lanLocal = true) {
   ${!lanLocal
     ? '<p class="muted" style="margin-top:12px">局域网密码与二维码仅在本机控制台可见。请坐到电脑前打开 127.0.0.1 控制台查看，网络端无法读取。</p>'
     : sensitive ? `
-  <div class="pinrow"><div class="pin">${esc(s.lanPin)}</div><button class="ghost copy" onclick='copyText(${JSON.stringify(s.lanPin)}, "局域网密码")'>${ico.copy}复制密码</button></div>
+  <div class="pinrow"><div class="pin">${esc(s.lanPin)}</div><button class="ghost copy" onclick='copyText(${js(s.lanPin)}, "局域网密码")'>${ico.copy}复制密码</button></div>
   ${qr(s.lanQr, '局域网二维码')}
-  <div class="urlrow"><a class="url" href="${esc(s.lanUrl || '#')}">${esc(s.lanUrl || '尚未生成地址')}</a><button class="ghost copy" onclick='copyText(${JSON.stringify(s.lanUrl || '')}, "连接地址")'>${ico.copy}复制地址</button></div>`
+  <div class="urlrow"><a class="url" href="${esc(s.lanUrl || '#')}">${esc(s.lanUrl || '尚未生成地址')}</a><button class="ghost copy" onclick='copyText(${js(s.lanUrl || '')}, "连接地址")'>${ico.copy}复制地址</button></div>`
     : '<p class="muted" style="margin-top:12px">局域网密码验证已关闭，地址与二维码已隐藏。请先在电脑本机开启密码验证。</p>'}
   <div class="actions two"><button class="ghost" onclick='${post('lan.setEnabled', { on: false })}'>${ico.power}关闭局域网</button>
   ${s.lanAuthEnabled
@@ -613,9 +622,9 @@ function adminHtml(s, sensitive = true, lanLocal = true) {
   : `<p class="muted" style="margin-top:12px">局域网未开启，开启后才会显示地址、二维码和密码。</p><div class="actions one"><button onclick='${post('lan.setEnabled', { on: true })}'>${ico.power}开启局域网</button></div>`}</div>
   <div class="card"><h2><span>◎</span>公网连接</h2><p class="muted">通过 Cloudflare 隧道访问，离开家也能用。公网密码独立于局域网。</p>
   ${tunnelPhase === 'running' && s.publicUrl && sensitive ? `
-  <div class="pinrow"><div class="pin">${esc(s.publicPin)}</div><button class="ghost copy" onclick='copyText(${JSON.stringify(s.publicPin)}, "公网密码")'>${ico.copy}复制密码</button></div>
+  <div class="pinrow"><div class="pin">${esc(s.publicPin)}</div><button class="ghost copy" onclick='copyText(${js(s.publicPin)}, "公网密码")'>${ico.copy}复制密码</button></div>
   ${qr(s.publicQr, '公网二维码')}
-  <div class="urlrow"><span class="url">${esc(s.publicUrl)}</span><button class="ghost copy" onclick='copyText(${JSON.stringify(s.publicUrl)}, "连接地址")'>${ico.copy}复制地址</button></div>
+  <div class="urlrow"><span class="url">${esc(s.publicUrl)}</span><button class="ghost copy" onclick='copyText(${js(s.publicUrl)}, "连接地址")'>${ico.copy}复制地址</button></div>
   <p class="muted" style="margin-top:-2px">二维码只含连接地址，不含密码；在手机端输入上方密码完成验证。</p>`
   : tunnelPhase === 'running' && !sensitive
     ? '<p class="muted" style="margin-top:12px">公网密码与地址已隐藏。请先开启局域网密码验证，再回到本机控制台查看。</p>'
@@ -640,11 +649,11 @@ function adminHtml(s, sensitive = true, lanLocal = true) {
   <script>
   var toastEl=document.createElement('div');toastEl.className='toast';document.body.appendChild(toastEl);var toastTimer;
   function toast(msg,isErr){toastEl.textContent=msg;toastEl.className='toast show'+(isErr?' err':'');clearTimeout(toastTimer);toastTimer=setTimeout(function(){toastEl.className='toast'},2200)}
-  var phaseMap=${JSON.stringify(phaseText)};
-  var tunnelState=${JSON.stringify(tunnelPhase)};
-  var tunnelBusy=${JSON.stringify(tunnelBusy)};
-  var ICON_START=${JSON.stringify(ico.globe)};
-  var ICON_STOP=${JSON.stringify(ico.power)};
+  var phaseMap=${js(phaseText)};
+  var tunnelState=${js(tunnelPhase)};
+  var tunnelBusy=${js(tunnelBusy)};
+  var ICON_START=${js(ico.globe)};
+  var ICON_STOP=${js(ico.power)};
   var pollTimer=null;
   function isBusyPhase(p){return p==='downloading'||p==='starting'||p==='stopping'}
   function renderTunnel(phase,error){
@@ -733,7 +742,7 @@ function adminHtml(s, sensitive = true, lanLocal = true) {
     if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(text).then(done,function(){fallback()})}else{fallback()}
     function fallback(){var i=document.createElement('textarea');i.value=text;document.body.appendChild(i);i.select();try{document.execCommand('copy');done()}catch(e){toast('复制失败，请长按选择',true)}document.body.removeChild(i)}
   }
-  renderTunnel(tunnelState,${JSON.stringify(s.tunnel.error || '')});
+  renderTunnel(tunnelState,${js(s.tunnel.error || '')});
   if(tunnelBusy)watchTunnel();
   window.act=act;
   </script></body></html>`;

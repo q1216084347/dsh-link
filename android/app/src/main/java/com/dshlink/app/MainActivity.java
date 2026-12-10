@@ -114,7 +114,7 @@ public class MainActivity extends AppCompatActivity {
 
         configureWebView();
         requestPermissionsIfNeeded();
-        webView.loadUrl("file:///android_asset/app/index.html");
+        webView.loadUrl(HOME_URL);
     }
 
     private void applySpacer(View spacer, int height) {
@@ -188,6 +188,20 @@ public class MainActivity extends AppCompatActivity {
 
     private boolean isActive() {
         return webView != null && !isFinishing() && !isDestroyed();
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        // 从扫码/系统权限弹窗返回后，部分 ROM 上 WebView 会失去焦点，
+        // 页面看着正常但触摸事件不进 DOM。显式恢复焦点和定时器。
+        if (webView != null) {
+            webView.resumeTimers();
+            webView.setClickable(true);
+            webView.setFocusable(true);
+            webView.setFocusableInTouchMode(true);
+            webView.requestFocus(View.FOCUS_FORWARD);
+        }
     }
 
     /** 配对信息（含访问密码）用 Android Keystore 中的 AES-GCM 密钥加密后保存。 */
@@ -281,8 +295,23 @@ public class MainActivity extends AppCompatActivity {
         }
     }
 
+    private static final String HOME_URL = "file:///android_asset/app/index.html";
+
+    private static boolean isRemoteUrl(String url) {
+        return url != null && (url.startsWith("http://") || url.startsWith("https://"));
+    }
+
     @Override
     public void onBackPressed() {
+        // 从远程 DSH 页返回时不要依赖 WebView 的 goBack()：前进/后退栈里残留的
+        // 旧页面可能带着失效的 dsh-auth cookie，再次打开就会命中上游 401。
+        // 直接重建首页并清掉历史，让每次连接都是干净导航。
+        if (isRemoteUrl(webView.getUrl())) {
+            webView.loadUrl(HOME_URL);
+            webView.clearHistory();
+            webView.clearCache(true);
+            return;
+        }
         if (webView.canGoBack()) {
             webView.goBack();
         } else {
@@ -356,19 +385,32 @@ public class MainActivity extends AppCompatActivity {
                             cm.setAcceptCookie(true);
                             // 会话 cookie 由原生显式写入第一方域名，不需要第三方 Cookie。
                             if (Build.VERSION.SDK_INT >= 21) cm.setAcceptThirdPartyCookies(webView, false);
-                            cm.setCookie(base, "dsh_link_session=; Max-Age=0; Path=/");
+                            // 清掉该主机下所有旧 cookie（含上游 dsh-auth-*）。
+                            // 回退再进入时如果残留旧的上游认证 cookie，会让登录回跳
+                            // 偶发命中 dsh web authentication required。
+                            String oldCookies = cm.getCookie(base);
+                            if (oldCookies != null) {
+                                for (String part : oldCookies.split(";")) {
+                                    String name = part.split("=", 2)[0].trim();
+                                    if (!name.isEmpty()) {
+                                        cm.setCookie(base, name + "=; Max-Age=0; Path=/");
+                                    }
+                                }
+                            }
                             cm.setCookie(base, responseCookie);
                             if (Build.VERSION.SDK_INT >= 21) cm.flush();
                         } catch (Exception e) {
                             notice = "写入会话失败：" + e.getMessage();
                         }
                     } else if (notice.isEmpty()) {
-                        notice = responseCode == 429 ? "尝试次数过多，请稍后再试" : "密码验证失败，请重新输入";
+                        notice = responseCode == 429
+                                ? "尝试次数过多，请稍后再试"
+                                : "密码不正确或已重置，请在电脑控制台复制新密码后重新添加";
                     }
                     // 失败时留在本地首页，并让页面撤掉连接过渡层；
                     // 旧逻辑无论成功失败都 loadUrl，用户会看到报错后又被带到一个未授权的页面。
                     if (!notice.isEmpty()) {
-                        Toast.makeText(MainActivity.this, notice, Toast.LENGTH_SHORT).show();
+                        Toast.makeText(MainActivity.this, notice, Toast.LENGTH_LONG).show();
                         try {
                             webView.evaluateJavascript(
                                     "window.dshLinkAuthFailed && window.dshLinkAuthFailed("
@@ -388,6 +430,8 @@ public class MainActivity extends AppCompatActivity {
                 if (!isActive()) return;
                 try {
                     IntentIntegrator integrator = new IntentIntegrator(MainActivity.this);
+                    integrator.setCaptureActivity(SquareCaptureActivity.class);
+                    integrator.setOrientationLocked(true);
                     integrator.setDesiredBarcodeFormats(IntentIntegrator.QR_CODE);
                     integrator.setPrompt("扫描电脑端 DSH Link 二维码");
                     integrator.setCameraId(0);

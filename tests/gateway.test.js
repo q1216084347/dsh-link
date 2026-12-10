@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { createServer, request as httpRequest } from 'node:http';
 import { createConnection } from 'node:net';
 import { networkInterfaces } from 'node:os';
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 
 import { createSettings, classifyHost, classifySource, policyHost, checkAccess, checkPin, createRateLimiter, sessionCookie, randomSessionKey, newPin, PIN_RE } from '../src/core.js';
@@ -967,3 +967,37 @@ test('status withholds the public address along with credentials when sensitive 
   }
 });
 
+
+test('local PWA entry uses a classic script and a refreshed service-worker cache', () => {
+  const html = readFileSync(join(process.cwd(), 'mobile', 'index.html'), 'utf8');
+  assert.match(html, /<script src="\.\/app\.js" defer><\/script>/);
+  assert.doesNotMatch(html, /type="module"/, 'file:// WebView may block ES module scripts');
+  const sw = readFileSync(join(process.cwd(), 'mobile', 'sw.js'), 'utf8');
+  assert.match(sw, /const CACHE = 'dsh-link-v6'/, 'bump cache when entry assets change');
+});
+
+test('admin console json-encodes inline script data against script-tag injection', async () => {
+  const home = testHome('dsh-link-admin-escape-');
+  const port = 13392;
+  const dshPort = 13393;
+  const mock = await mockDsh(dshPort);
+  const settings = createSettings(home);
+  const service = createDshLinkService({
+    home, port, dshPort, settings, sessionKey: randomSessionKey(), host: '127.0.0.1', log: () => {},
+  });
+  const originalStatus = service.tunnel.status.bind(service.tunnel);
+  service.tunnel.status = () => ({ ...originalStatus(), error: '</script><script>alert(1)</script>' });
+  await service.start();
+  try {
+    const res = await rawRequest(port, '/dsh-link/admin');
+    assert.equal(res.status, 200);
+    const html = res.text();
+    assert.doesNotMatch(html, /<\/script><script>alert\(1\)<\/script>/);
+    assert.match(html, /\\u003cscript\\u003e/, 'inline JSON must escape angle brackets');
+  } finally {
+    service.tunnel.status = originalStatus;
+    await service.dispose();
+    await new Promise((resolve) => mock.close(resolve));
+    rmSync(home, { recursive: true, force: true });
+  }
+});

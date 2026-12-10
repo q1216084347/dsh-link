@@ -24,7 +24,9 @@ export async function runCli(argv = process.argv.slice(2)) {
     dshPort: args['dsh-port'] ? Number(args['dsh-port']) : 3080,
     host: args.host || '0.0.0.0',
     // 启动 token 只从环境变量读取，避免出现在进程参数中被本机其他用户看到。
-    launchToken: () => String(process.env.DSH_LAUNCH_TOKEN || ''),
+    // 桌面直连模式改用持久密钥签发 cookie，绝不携带 web profile 的一次性 token，
+    // 否则桌面 DSH 重启后旧 token 会让登录回跳变成 303/401 循环。
+    launchToken: args.desktop ? () => '' : () => String(process.env.DSH_LAUNCH_TOKEN || ''),
     desktop: !!args.desktop,
     log: (msg) => console.log(`[dsh-link] ${msg}`),
   });
@@ -33,9 +35,7 @@ export async function runCli(argv = process.argv.slice(2)) {
   if (args['no-lan']) service.settings.setLanEnabled(false);
   if (args['tunnel-mode']) service.settings.setTunnelMode(args['tunnel-mode']);
   if (args.hostname) service.settings.setTunnelHostname(args.hostname);
-  if (args['tunnel-token'] && args['tunnel-token'] !== true) {
-    service.settings.setTunnelConfig({ token: args['tunnel-token'] });
-  }
+  // Tunnel Token 是长期凭据，禁止走进程参数；只能通过本机控制台/RPC 配置。
 
   await service.start();
   const s = await service.status();

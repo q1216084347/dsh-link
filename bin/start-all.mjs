@@ -168,9 +168,15 @@ function tryStartGatewayFromLine(line) {
   return true;
 }
 
+// DSH Web 会把一次性启动 token 打到 stdout；进程参数里没有它，但终端回滚/录屏仍可能留下，
+// 因此显示前统一打码，解析仍用原始文本。
+const TOKEN_IN_OUTPUT = /([?&]token=)[A-Za-z0-9_-]{8,128}/gi;
+function redactTokens(text) {
+  return String(text).replace(TOKEN_IN_OUTPUT, '$1[redacted]');
+}
 web.stdout.on('data', (chunk) => {
   const text = chunk.toString();
-  process.stdout.write(text);
+  process.stdout.write(redactTokens(text));
   if (gateway) return;
   stdoutBuffer += text;
   const lines = stdoutBuffer.split(/\r?\n/);
@@ -179,7 +185,7 @@ web.stdout.on('data', (chunk) => {
     if (tryStartGatewayFromLine(line)) break;
   }
 });
-web.stderr.on('data', (chunk) => process.stderr.write(chunk));
+web.stderr.on('data', (chunk) => process.stderr.write(redactTokens(chunk.toString())));
 web.on('exit', (code, signal) => {
   clearTimeout(tokenTimer);
   clearTimeout(browserTimer);

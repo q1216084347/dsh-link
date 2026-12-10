@@ -106,6 +106,8 @@ export function createTunnelManager({ port, settings, log = () => {}, onReady = 
   let stopRequested = false;
   // 记录所有 stop 调用（含重复调用），用于区分健康检查重建与用户手动关闭。
   let stopCallCount = 0;
+  // 命名隧道 token 只经环境变量传给 cloudflared，避免出现在进程参数/任务管理器中。
+  let tunnelEnv = {};
 
   function setState(next, extra = {}) {
     phase = next;
@@ -114,13 +116,15 @@ export function createTunnelManager({ port, settings, log = () => {}, onReady = 
   }
 
   function argsFor(selectedMode) {
+    tunnelEnv = {};
     if (selectedMode === 'named') {
       const token = settings.tunnelToken;
       if (!token) throw new Error('命名隧道需要先填写 Tunnel Token');
       const hostname = settings.tunnelHostname;
       // 命名隧道的公网地址由 Cloudflare 控制台配置，URL 只能由用户填写。
       if (hostname) url = `https://${hostname}`;
-      return ['tunnel', '--no-autoupdate', 'run', '--token', token];
+      tunnelEnv.TUNNEL_TOKEN = token;
+      return ['tunnel', '--no-autoupdate', 'run'];
     }
     metricsPort = 47_000 + (port % 1000);
     return [
@@ -157,7 +161,7 @@ export function createTunnelManager({ port, settings, log = () => {}, onReady = 
         const args = argsFor(mode);
         setState('starting');
         child = spawnProcess(binary, args, {
-          env: cleanEnv(),
+          env: cleanEnv(tunnelEnv),
           stdio: ['ignore', 'pipe', 'pipe'],
           windowsHide: true,
         });

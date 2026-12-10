@@ -217,7 +217,9 @@ export function createGatewayProxy({
       const ext = extname(file).toLowerCase();
       res.writeHead(200, {
         'content-type': MIME[ext] || 'application/octet-stream',
-        'cache-control': ext === '.html' ? 'no-cache' : 'public, max-age=3600',
+        // PWA 脚本/样式更新后必须立刻可被重新校验，避免旧入口脚本长期残留。
+        'cache-control': ['.html', '.js', '.css', '.webmanifest'].includes(ext)
+          ? 'no-cache' : 'public, max-age=3600',
       });
       res.end(req.method === 'HEAD' ? undefined : body);
     } catch {
@@ -408,7 +410,6 @@ export function createGatewayProxy({
         } else {
           upstreamPath = withLaunchToken(upstreamPath, req.method, req.headers.cookie, launchToken());
         }
-
         const proxyReq = httpRequest({
           hostname: activeUpstream.host,
           port: activeUpstream.port,
@@ -416,6 +417,9 @@ export function createGatewayProxy({
           path: upstreamPath,
       headers: upstreamHeaders(req, authority, hostKind),
     }, (proxyRes) => {
+          // 桌面直连下上游 401 通常意味着签发的 cookie 与当前桌面进程不再匹配，
+          // 立即触发一次重发现，避免网关持续用旧端口/旧密钥转发。
+          if (proxyRes.statusCode === 401 && resolveUpstream) onUpstreamError();
           const headers = { ...proxyRes.headers };
           const isHtml = /(^|\/)html/i.test(String(headers['content-type'] || ''));
           const compressed = /(gzip|br|deflate)/i.test(String(headers['content-encoding'] || ''));
