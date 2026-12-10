@@ -94,7 +94,9 @@ export function createDshLinkService({
       desktopReady = true;
       return true;
     }
-    const secret = desktopWeb?.secret || await readBrowserSecret(home).catch(() => null);
+    // 桌面进程重启可能更换浏览器会话密钥，凭据文件是权威来源，每次重发现都重读，
+    // 不能一直复用缓存的旧 secret，否则重签的 cookie 会持续被上游判为 401。
+    const secret = await readBrowserSecret(home).catch(() => null) || desktopWeb?.secret || null;
     if (!secret) { log('dsh-link: 桌面直连缺少浏览器会话密钥'); return false; }
     // 现有端口仍有效时直接复用，避免每次请求都扫端口。
     if (desktopWeb?.port && await verifyDesktopWeb(desktopWeb.port, secret)) {
@@ -470,7 +472,8 @@ export function createDshLinkService({
       host,
       upstream: { host: '127.0.0.1', port: activeDshPort() },
       resolveUpstream: desktop ? () => ({ host: '127.0.0.1', port: activeDshPort() }) : null,
-      onUpstreamError: desktop ? () => { void resolveDesktopWeb().catch(() => {}); } : () => {},
+      // 返回 Promise，代理层在 401 重试前等待重发现完成，确保用新端口/新密钥重签。
+      onUpstreamError: desktop ? () => resolveDesktopWeb() : async () => false,
       isPublicHostAllowed: publicHostAllowed,
       settings,
       sessionKey,

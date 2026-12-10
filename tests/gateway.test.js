@@ -19,6 +19,11 @@ const TMP_ROOT = join(process.cwd(), '.cache', 'tmp');
 mkdirSync(TMP_ROOT, { recursive: true });
 const testHome = (prefix) => mkdtempSync(join(TMP_ROOT, prefix));
 
+// 控制台用 HTML 实体转义显示密码；随机密码可能含 & < > 等字符，断言前先解码。
+const htmlDecode = (text) => String(text).replace(/&(amp|lt|gt|quot|#39);/g, (_, name) => ({
+  amp: '&', lt: '<', gt: '>', quot: '"', '#39': "'",
+})[name]);
+
 function lanIp() {
   for (const list of Object.values(networkInterfaces())) {
     for (const n of list || []) if (n.family === 'IPv4' && !n.internal) return n.address;
@@ -283,13 +288,13 @@ test('admin console hides credentials and QR until each connection is enabled', 
     assert.equal(page.status, 200);
     assert.match(html, /局域网未开启/);
     assert.match(html, /公网未开启/);
-    assert.ok(!html.includes(lanPin));
-    assert.ok(!html.includes(publicPin));
+    assert.ok(!htmlDecode(html).includes(lanPin));
+    assert.ok(!htmlDecode(html).includes(publicPin));
     assert.doesNotMatch(html, /data:image\/png/);
     assert.doesNotMatch(html, /复制地址/);
 
     await service.rpcHandler(LINK_ENDPOINTS.lanSetEnabled, { on: true });
-    const enabled = (await rawRequest(port, '/dsh-link/admin')).text();
+    const enabled = htmlDecode((await rawRequest(port, '/dsh-link/admin')).text());
     assert.ok(enabled.includes(lanPin));
     assert.match(enabled, /复制地址/);
     assert.ok(!enabled.includes(publicPin));
@@ -851,7 +856,7 @@ test('LAN password is local-only across admin, status, RPC and plugin RPC', asyn
 
     const local = await rawRequest(port, '/dsh-link/admin');
     assert.equal(local.status, 200);
-    assert.ok(local.text().includes(lanPin), 'loopback console still shows the LAN PIN');
+    assert.ok(htmlDecode(local.text()).includes(lanPin), 'loopback console still shows the LAN PIN');
     const localStatus = JSON.parse((await rawRequest(port, '/dsh-link/status')).text());
     assert.equal(localStatus.lanPin, lanPin);
   } finally {
@@ -998,6 +1003,61 @@ test('admin console json-encodes inline script data against script-tag injection
     service.tunnel.status = originalStatus;
     await service.dispose();
     await new Promise((resolve) => mock.close(resolve));
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('desktop direct mode retries once after upstream 401 and follows rediscovered port', async () => {
+  const home = testHome('dsh-link-desktop-retry-');
+  const stalePort = 13220;
+  const freshPort = 13221;
+  const port = 13222;
+  const secret = Buffer.alloc(32, 9);
+
+  // 旧桌面进程仍监听旧端口，但对任何 cookie 都回 401（模拟重启后密钥失效）。
+  const stale = createServer((req, res) => {
+    res.writeHead(401, { 'content-type': 'text/plain' });
+    res.end('dsh web authentication required; reopen the URL printed by dsh web.');
+  });
+  await new Promise((resolve) => stale.listen(stalePort, '127.0.0.1', resolve));
+
+  // 新桌面进程要求带 dsh-auth cookie，否则 401。
+  const fresh = createServer((req, res) => {
+    if (!/dsh-auth-/.test(String(req.headers.cookie || ''))) {
+      res.writeHead(401, { 'content-type': 'text/plain' });
+      res.end('dsh web authentication required');
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+    res.end('<!doctype html><title>DSH</title><div id="root">fresh</div>');
+  });
+  await new Promise((resolve) => fresh.listen(freshPort, '127.0.0.1', resolve));
+
+  const settings = createSettings(home);
+  settings.setLanAuthEnabled(false);
+  let currentPort = stalePort;
+  let rediscoveries = 0;
+  const service = createDshLinkService({
+    home, port, dshPort: 13081, settings, sessionKey: randomSessionKey(), host: '127.0.0.1', log: () => {},
+    desktop: true,
+    desktopResolver: async () => {
+      rediscoveries += 1;
+      // 首次请求触发 401 时，模拟桌面进程已切到新端口。
+      if (rediscoveries > 1) currentPort = freshPort;
+      return { port: currentPort, authority: `127.0.0.1:${currentPort}`, secret };
+    },
+  });
+  await service.start();
+  try {
+    // 第一次请求就应拿到新端口的成功响应，而不是把 401 暴露给用户。
+    const res = await rawRequest(port, '/');
+    assert.equal(res.status, 200);
+    assert.match(res.text(), /fresh/);
+    assert.ok(rediscoveries >= 2, '401 must trigger rediscovery before retry');
+  } finally {
+    await service.dispose();
+    stale.close();
+    fresh.close();
     rmSync(home, { recursive: true, force: true });
   }
 });

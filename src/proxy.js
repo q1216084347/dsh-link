@@ -401,68 +401,84 @@ export function createGatewayProxy({
           };
         }
 
-        // 构造发往 dsh web 的请求。桌面进程重启换端口时，这里每次取最新上游。
-        const activeUpstream = currentUpstream();
-        const authority = `${activeUpstream.host}:${activeUpstream.port}`;
-        let upstreamPath = stripAuthToken(stripDesktopMarkers(rawUrl));
-        if (pathname === '/' && new URL(upstreamPath, 'http://x').searchParams.has('dsh-link-auth')) {
-          upstreamPath = withLaunchToken(upstreamPath, 'GET', req.headers.cookie, launchToken());
-        } else {
-          upstreamPath = withLaunchToken(upstreamPath, req.method, req.headers.cookie, launchToken());
-        }
-        const proxyReq = httpRequest({
-          hostname: activeUpstream.host,
-          port: activeUpstream.port,
-          method: req.method,
-          path: upstreamPath,
-      headers: upstreamHeaders(req, authority, hostKind),
-    }, (proxyRes) => {
-          // 桌面直连下上游 401 通常意味着签发的 cookie 与当前桌面进程不再匹配，
-          // 立即触发一次重发现，避免网关持续用旧端口/旧密钥转发。
-          if (proxyRes.statusCode === 401 && resolveUpstream) onUpstreamError();
-          const headers = { ...proxyRes.headers };
-          const isHtml = /(^|\/)html/i.test(String(headers['content-type'] || ''));
-          const compressed = /(gzip|br|deflate)/i.test(String(headers['content-encoding'] || ''));
-          const shouldInject = !!injection && isHtml && !compressed;
-          // 只放宽需要注入脚本的 HTML 的 CSP（加 nonce）；其它资源与 XFO 原样保留。
-          let nonce = '';
-          if (shouldInject) {
-            nonce = randomBytes(12).toString('base64url');
-            for (const key of Object.keys(headers)) {
-              if (/^content-security-policy/i.test(key)) headers[key] = cspWithNonce(headers[key], nonce);
-            }
-            delete headers['content-length'];
+        // 桌面进程重启后，第一次请求可能命中旧端口/旧密钥，上游回 401。
+        // 直接把 401 透传给用户会出现「第一次打开报认证失败、再打开又好了」。
+        // 这里在 401 时先等待重发现完成，再用最新上游重试一次（仅幂等请求）。
+        const canRetryAuth = !!resolveUpstream && (req.method === 'GET' || req.method === 'HEAD');
+        let authRetried = false;
+        let currentProxyReq = null;
+        res.on('close', () => { if (currentProxyReq && !res.writableEnded) currentProxyReq.destroy(); });
+
+        const forward = () => {
+          // 每次取最新上游：桌面进程重启换端口时，这里会读到重发现后的地址。
+          const activeUpstream = currentUpstream();
+          const authority = `${activeUpstream.host}:${activeUpstream.port}`;
+          let upstreamPath = stripAuthToken(stripDesktopMarkers(rawUrl));
+          if (pathname === '/' && new URL(upstreamPath, 'http://x').searchParams.has('dsh-link-auth')) {
+            upstreamPath = withLaunchToken(upstreamPath, 'GET', req.headers.cookie, launchToken());
+          } else {
+            upstreamPath = withLaunchToken(upstreamPath, req.method, req.headers.cookie, launchToken());
           }
-          res.writeHead(proxyRes.statusCode || 502, headers);
-          const chunks = shouldInject ? [] : null;
-          proxyRes.on('data', (chunk) => {
-            if (chunks) chunks.push(chunk);
-            else res.write(chunk);
-          });
-          proxyRes.on('end', () => {
-            if (chunks) {
-              const tagged = injection.replace(/<script\b/gi, `<script nonce="${nonce}"`);
-              res.end(injectIntoHtml(Buffer.concat(chunks), tagged));
-            } else {
-              res.end();
+          const proxyReq = httpRequest({
+            hostname: activeUpstream.host,
+            port: activeUpstream.port,
+            method: req.method,
+            path: upstreamPath,
+            headers: upstreamHeaders(req, authority, hostKind),
+          }, (proxyRes) => {
+            if (proxyRes.statusCode === 401 && canRetryAuth && !authRetried) {
+              authRetried = true;
+              proxyRes.resume();
+              void Promise.resolve(onUpstreamError())
+                .catch(() => {})
+                .finally(forward);
+              return;
             }
-          });
-          proxyRes.on('error', () => res.end());
-        });
-    proxyReq.on('error', (err) => {
-      log(`dsh-link: upstream error ${err?.message || err}`);
-      // 桌面进程可能刚重启换了端口：连接失败时立即触发一次重发现。
-      if (resolveUpstream) onUpstreamError();
-      if (!res.headersSent) {
-            res.writeHead(502, {
-              'content-type': 'text/html; charset=utf-8',
-              'cache-control': 'no-store',
+            const headers = { ...proxyRes.headers };
+            const isHtml = /(^|\/)html/i.test(String(headers['content-type'] || ''));
+            const compressed = /(gzip|br|deflate)/i.test(String(headers['content-encoding'] || ''));
+            const shouldInject = !!injection && isHtml && !compressed;
+            // 只放宽需要注入脚本的 HTML 的 CSP（加 nonce）；其它资源与 XFO 原样保留。
+            let nonce = '';
+            if (shouldInject) {
+              nonce = randomBytes(12).toString('base64url');
+              for (const key of Object.keys(headers)) {
+                if (/^content-security-policy/i.test(key)) headers[key] = cspWithNonce(headers[key], nonce);
+              }
+              delete headers['content-length'];
+            }
+            res.writeHead(proxyRes.statusCode || 502, headers);
+            const chunks = shouldInject ? [] : null;
+            proxyRes.on('data', (chunk) => {
+              if (chunks) chunks.push(chunk);
+              else res.write(chunk);
             });
-            res.end(upstreamErrorHtml(activeUpstream.port));
-          }
-        });
-        req.pipe(proxyReq);
-        res.on('close', () => { if (!res.writableEnded) proxyReq.destroy(); });
+            proxyRes.on('end', () => {
+              if (chunks) {
+                const tagged = injection.replace(/<script\b/gi, `<script nonce="${nonce}"`);
+                res.end(injectIntoHtml(Buffer.concat(chunks), tagged));
+              } else {
+                res.end();
+              }
+            });
+            proxyRes.on('error', () => res.end());
+          });
+          proxyReq.on('error', (err) => {
+            log(`dsh-link: upstream error ${err?.message || err}`);
+            // 桌面进程可能刚重启换了端口：连接失败时立即触发一次重发现。
+            if (resolveUpstream) void Promise.resolve(onUpstreamError()).catch(() => {});
+            if (!res.headersSent) {
+              res.writeHead(502, {
+                'content-type': 'text/html; charset=utf-8',
+                'cache-control': 'no-store',
+              });
+              res.end(upstreamErrorHtml(activeUpstream.port));
+            }
+          });
+          currentProxyReq = proxyReq;
+          req.pipe(proxyReq);
+        };
+        forward();
       } catch (err) {
         log(`dsh-link: proxy failure ${err?.message || err}`);
         if (!res.headersSent) res.writeHead(500, { 'content-type': 'text/plain; charset=utf-8' });
