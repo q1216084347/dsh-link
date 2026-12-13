@@ -100,6 +100,10 @@ export function createDshLinkService({
     if (!secret) { log('dsh-link: 桌面直连缺少浏览器会话密钥'); return false; }
     // 现有端口仍有效时直接复用，避免每次请求都扫端口。
     if (desktopWeb?.port && await verifyDesktopWeb(desktopWeb.port, secret)) {
+      // 关键：必须用这次读到的 secret 刷新缓存。桌面进程重启会更换浏览器会话密钥，
+      // 只重读局部变量而不写回 desktopWeb.secret，后续 signDesktopCookie 仍用旧密钥，
+      // 上游会持续返回「dsh web authentication required」，401 重试也永远无法恢复。
+      desktopWeb = { ...desktopWeb, secret };
       desktopReady = true;
       return true;
     }

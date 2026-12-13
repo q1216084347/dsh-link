@@ -197,3 +197,24 @@ test('named tunnel token travels by environment, never by process arguments', as
     rmSync(home, { recursive: true, force: true });
   }
 });
+
+test('cloudflare rate limit is reported with an actionable message', async () => {
+  const { home, settings } = makeSettings();
+  const child = fakeChild(4445);
+  const manager = createTunnelManager({
+    port: 13287, settings, spawnProcess: () => child, log: () => {}, onReady: () => {},
+  });
+  try {
+    await manager.start({ mode: 'quick', wait: false });
+    await sleep(20);
+    child.stderr.emit('data', Buffer.from('quick tunnel provisioning failed with status 429'));
+    child.emit('exit', 1);
+    await sleep(50);
+    assert.equal(manager.status().phase, 'failed');
+    assert.match(manager.status().error, /限流.*429/);
+    assert.match(manager.status().error, /命名隧道/);
+  } finally {
+    await manager.dispose();
+    rmSync(home, { recursive: true, force: true });
+  }
+});

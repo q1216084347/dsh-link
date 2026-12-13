@@ -1,9 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer, request as httpRequest } from 'node:http';
+import { createHmac } from 'node:crypto';
 import { createConnection } from 'node:net';
 import { networkInterfaces } from 'node:os';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 
 import { createSettings, classifyHost, classifySource, policyHost, checkAccess, checkPin, createRateLimiter, sessionCookie, randomSessionKey, newPin, PIN_RE } from '../src/core.js';
@@ -1001,6 +1002,111 @@ test('admin console json-encodes inline script data against script-tag injection
     assert.match(html, /\\u003cscript\\u003e/, 'inline JSON must escape angle brackets');
   } finally {
     service.tunnel.status = originalStatus;
+    await service.dispose();
+    await new Promise((resolve) => mock.close(resolve));
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('desktop direct mode refreshes cached secret when credentials rotate on the same port', async () => {
+  const home = testHome('dsh-link-secret-rotate-');
+  const dshPort = 13230;
+  const port = 13231;
+  const oldSecret = Buffer.alloc(32, 3);
+  const newSecret = Buffer.alloc(32, 7);
+  const credentialFile = join(home, '.credentials.yaml');
+  const writeCredentials = (secret) => {
+    const text = `client-connection/browser-session:\n    secret: ${secret.toString('base64url')}\n`;
+    mkdirSync(home, { recursive: true });
+    writeFileSync(credentialFile, text);
+  };
+  writeCredentials(oldSecret);
+
+  // 端口不变，但上游只认当前密钥（模拟桌面进程内部重启换密钥、端口复用）。
+  // cookie 名由 authority 哈希决定，值里的签名随密钥变化；用完整签名比对当前 activeSecret。
+  let activeSecret = oldSecret;
+  const mock = createServer((req, res) => {
+    const cookie = String(req.headers.cookie || '');
+    const value = (cookie.match(/dsh-auth-[^=]+=(v1\.[^;\s]+)/) || [])[1] || '';
+    const parts = value.split('.');
+    let valid = false;
+    if (parts.length === 3) {
+      try {
+        const padded = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+        const body = JSON.parse(Buffer.from(padded, 'base64').toString('utf8'));
+        const expectedSig = createHmac('sha256', activeSecret).update(parts[1]).digest('base64url');
+        valid = body.version === 1 && body.authority === `127.0.0.1:${dshPort}` && expectedSig === parts[2];
+      } catch { /* ignore */ }
+    }
+    if (!valid) {
+      res.writeHead(401, { 'content-type': 'text/plain' });
+      res.end('dsh web authentication required; reopen the URL printed by dsh web.');
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+    res.end('<!doctype html><title>DSH</title><div id="root">rotated</div>');
+  });
+  await new Promise((resolve) => mock.listen(dshPort, '127.0.0.1', resolve));
+
+  const settings = createSettings(home);
+  settings.setLanAuthEnabled(false);
+  const service = createDshLinkService({
+    home, port, dshPort, settings, sessionKey: randomSessionKey(), host: '127.0.0.1', log: () => {},
+    desktop: true,
+  });
+  await service.start();
+  try {
+    const first = await rawRequest(port, '/');
+    assert.equal(first.status, 200);
+    assert.match(first.text(), /rotated/);
+
+    // 轮换凭据文件里的密钥；后台重发现必须用新 secret 覆盖缓存，否则代理仍签旧密钥 → 401。
+    activeSecret = newSecret;
+    writeCredentials(newSecret);
+    await service.refreshDesktop();
+
+    const afterRotate = await rawRequest(port, '/');
+    assert.equal(afterRotate.status, 200, 'rotated secret must be picked up, not leak a 401');
+    assert.match(afterRotate.text(), /rotated/);
+  } finally {
+    await service.dispose();
+    await new Promise((resolve) => mock.close(resolve));
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('desktop direct mode survives several 401s during desktop web restart', async () => {
+  const home = testHome('dsh-link-desktop-restart-window-');
+  const dshPort = 13250;
+  const port = 13251;
+  let attempts = 0;
+  const mock = createServer((req, res) => {
+    attempts += 1;
+    // 模拟桌面 Web 重启窗口：前两次 401，第三次才带有效 cookie 就绪。
+    if (attempts < 3 || !/dsh-auth-/.test(String(req.headers.cookie || ''))) {
+      res.writeHead(401, { 'content-type': 'text/plain' });
+      res.end('dsh web authentication required; reopen the URL printed by dsh web.');
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+    res.end('<!doctype html><title>DSH</title><div id="root">recovered</div>');
+  });
+  await new Promise((resolve) => mock.listen(dshPort, '127.0.0.1', resolve));
+
+  const settings = createSettings(home);
+  settings.setLanAuthEnabled(false);
+  const service = createDshLinkService({
+    home, port, dshPort, settings, sessionKey: randomSessionKey(), host: '127.0.0.1', log: () => {},
+    desktop: true,
+    desktopResolver: async () => ({ port: dshPort, authority: `127.0.0.1:${dshPort}`, secret: Buffer.alloc(32, 5) }),
+  });
+  await service.start();
+  try {
+    const res = await rawRequest(port, '/');
+    assert.equal(res.status, 200, 'restart-window 401s must be retried, not shown to user');
+    assert.match(res.text(), /recovered/);
+    assert.ok(attempts >= 3, 'expected several upstream attempts');
+  } finally {
     await service.dispose();
     await new Promise((resolve) => mock.close(resolve));
     rmSync(home, { recursive: true, force: true });

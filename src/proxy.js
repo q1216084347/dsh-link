@@ -403,9 +403,11 @@ export function createGatewayProxy({
 
         // 桌面进程重启后，第一次请求可能命中旧端口/旧密钥，上游回 401。
         // 直接把 401 透传给用户会出现「第一次打开报认证失败、再打开又好了」。
-        // 这里在 401 时先等待重发现完成，再用最新上游重试一次（仅幂等请求）。
+        // 桌面 Web 重启需要时间，单次重试可能仍落在窗口里，因此做几次带短退避的重试；
+        // 每次都先等待重发现完成并重新签发 cookie，再转发到最新上游（仅幂等请求）。
+        const maxAuthRetries = 3;
         const canRetryAuth = !!resolveUpstream && (req.method === 'GET' || req.method === 'HEAD');
-        let authRetried = false;
+        let authRetries = 0;
         let currentProxyReq = null;
         res.on('close', () => { if (currentProxyReq && !res.writableEnded) currentProxyReq.destroy(); });
 
@@ -426,11 +428,12 @@ export function createGatewayProxy({
             path: upstreamPath,
             headers: upstreamHeaders(req, authority, hostKind),
           }, (proxyRes) => {
-            if (proxyRes.statusCode === 401 && canRetryAuth && !authRetried) {
-              authRetried = true;
+            if (proxyRes.statusCode === 401 && canRetryAuth && authRetries < maxAuthRetries) {
+              authRetries += 1;
               proxyRes.resume();
               void Promise.resolve(onUpstreamError())
                 .catch(() => {})
+                .then(() => new Promise((r) => setTimeout(r, 120 * authRetries)))
                 .finally(forward);
               return;
             }

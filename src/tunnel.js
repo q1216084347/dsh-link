@@ -11,6 +11,26 @@ import { get as httpGet } from 'node:http';
 const CACHE_BIN = join(process.cwd(), '.cache', 'bin');
 const URL_RE = /https:\/\/[a-z0-9-]+\.trycloudflare\.com/i;
 
+function safeOutput(text, secret = '') {
+  let lines = String(text || '').replace(/\r/g, '\n').split('\n').map((x) => x.trim()).filter(Boolean);
+  if (secret) lines = lines.map((x) => x.split(secret).join('***'));
+  return lines.slice(-6).join(' | ').slice(0, 500);
+}
+
+function explainFailure(text, code, secret = '') {
+  const detail = safeOutput(text, secret);
+  if (/status\s*429|429\s*(?:too many requests|rate)/i.test(detail)) {
+    return 'Cloudflare 快速隧道申请被限流（HTTP 429），请稍后再试；频繁开关会触发，长期公网访问建议配置命名隧道。';
+  }
+  if (/permission denied|access is denied|cannot run|not recognized/i.test(detail)) {
+    return `cloudflared 无法启动：${detail || code}`;
+  }
+  if (/failed to connect|connection refused|dial tcp|no such host|lookup .*failure|proxy/i.test(detail)) {
+    return `无法连接 Cloudflare 边缘，请检查网络或代理设置：${detail || code}`;
+  }
+  return detail ? `${detail}（cloudflared 退出：${code}）` : `cloudflared exited (${code})`;
+}
+
 function cleanEnv(extra = {}) {
   const env = { ...process.env };
   for (const key of Object.keys(env)) {
@@ -185,13 +205,14 @@ export function createTunnelManager({ port, settings, log = () => {}, onReady = 
         child.stderr.on('data', onOutput);
         child.once('error', (err) => {
           if (gen !== generation || !child) return;
-          error = err?.message || String(err);
+          const reason = err?.message || String(err);
+          error = explainFailure(`${buffer}\n${reason}`, reason, settings.tunnelToken);
           setState('failed', { error });
           child = null;
         });
         child.once('exit', (code) => {
           if (gen !== generation || !child) return;
-          error = `cloudflared exited (${code})`;
+          error = explainFailure(buffer, code, settings.tunnelToken);
           setState('failed', { error });
           url = null;
           child = null;
@@ -210,7 +231,8 @@ export function createTunnelManager({ port, settings, log = () => {}, onReady = 
           onReady(mode, url);
         }
         if (!url && !error) {
-          error = '隧道启动超时，未获取到公网地址';
+          const detail = safeOutput(buffer, settings.tunnelToken);
+          error = detail ? `隧道启动超时，未获取到公网地址：${detail}` : '隧道启动超时，未获取到公网地址';
           setState('failed', { error });
         }
         if (url) startHealthCheck(gen);
