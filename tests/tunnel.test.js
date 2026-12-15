@@ -124,6 +124,40 @@ test('user stop during a health-check stop also disables auto tunnel', async () 
   }
 });
 
+test('restore keeps public access off by default even if autoTunnel was left on', async () => {
+  const { home, settings } = makeSettings();
+  settings.setAutoTunnel(true); // 模拟上次会话开启过公网，残留自动恢复标记
+  let spawnCount = 0;
+  let spawnedChild = null;
+  const manager = createTunnelManager({
+    port: 13284,
+    settings,
+    spawnProcess: () => {
+      spawnCount += 1;
+      spawnedChild = fakeChild(4444);
+      return spawnedChild;
+    },
+    log: () => {},
+    onReady: () => {},
+  });
+  try {
+    const restored = await manager.restore();
+    assert.equal(spawnCount, 0, 'startup restore must not launch cloudflared by default');
+    assert.equal(restored.phase, 'idle');
+    assert.equal(restored.autoRestore, false, 'stale autoTunnel flag should be cleared');
+
+    // 显式开启仍然有效（默认关闭不等于禁用公网功能）。
+    await manager.start({ mode: 'quick', wait: false });
+    await sleep(20);
+    spawnedChild.stdout.emit('data', Buffer.from('INFO https://explicit-1234.trycloudflare.com'));
+    await sleep(650);
+    assert.equal(manager.status().phase, 'running');
+  } finally {
+    await manager.dispose();
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
 test('start right after stop during startup is not silently dropped', async () => {
   const { home, settings } = makeSettings();
   let spawnCount = 0;

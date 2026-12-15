@@ -361,8 +361,12 @@ export function createTunnelManager({ port, settings, log = () => {}, onReady = 
   }
 
   async function restore() {
-    if (!settings.autoTunnel) return status();
-    return start({ mode: settings.tunnelMode, wait: false });
+    // 公网默认关闭：即使上次会话开启过隧道（autoTunnel 残留 true），重启后也不自动拉起。
+    // 需要公网时必须由用户显式开启（控制台「开启公网」按钮或 CLI --public）。
+    // 同时清掉残留标记，让 status().autoRestore 与实际行为一致。
+    // 注意：autoTunnel 仍被 stop()/健康检查的重建竞态逻辑使用，这里只禁用「启动自动恢复」。
+    if (settings.autoTunnel) settings.setAutoTunnel(false);
+    return status();
   }
 
   function status() {

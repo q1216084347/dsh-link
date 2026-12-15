@@ -5,15 +5,21 @@
 // 启动 token 只在进程内存里，但签名 secret 持久存在 $DSH_HOME/.credentials.yaml，
 // 同一个 home 下的 desktop / web 进程共用它。用它签发 authority 绑定的 v1 cookie
 // 即可通过桌面 Web 的认证，无需拿到只在进程启动时打印一次的 token。
+//
+// 识别端口【不能】依赖认证页文案：文案会随 DSH 版本变化（旧版
+// "dsh web authentication required"，新版 "Connect to this Host"）。
+// 可靠判据是密码学事实——用凭据里的 secret 签发的 cookie，能把该端口从
+// 「需要认证」变成 200 HTML 页面。只有持有同一把密钥的 DSH Web 才能通过。
 
 import { createHash, createHmac } from 'node:crypto';
-import { readFile, readdir } from 'node:fs/promises';
+import { readFile } from 'node:fs/promises';
 import { execFile } from 'node:child_process';
 import { join } from 'node:path';
 
 const CREDENTIAL_SECTION = /^\s*client-connection\/browser-session:\s*$/;
 const SECRET_LINE = /^\s*secret:\s*(\S+)\s*$/;
-const AUTH_HINT = /dsh web authentication required/i;
+// 仅用于诊断输出，不作为判定条件（见文件头说明）。
+const AUTH_HINT = /dsh web authentication required|connect to this host/i;
 
 function base64url(value) {
   return Buffer.from(value).toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
@@ -53,7 +59,8 @@ export function signDesktopCookie(secret, authority, { ttlMs = 24 * 60 * 60 * 10
   return `${name}=v1.${body}.${signature}`;
 }
 
-function listeningLoopbackPorts() {
+/** 列出本机 loopback 上正在监听的端口（供发现与诊断脚本共用）。 */
+export function listListeningPorts() {
   return new Promise((resolve) => {
     const done = (ports) => resolve([...new Set(ports)].sort((a, b) => a - b));
     if (process.platform === 'win32') {
@@ -83,42 +90,91 @@ function listeningLoopbackPorts() {
   });
 }
 
-async function probePort(port, secret, { timeoutMs = 1200 } = {}) {
+function titleOf(html) {
+  return (String(html).match(/<title[^>]*>([^<]*)<\/title>/i) || [])[1]?.trim() || '';
+}
+
+// 前端挂载点会随框架升级变化（root / app / ...），做宽松判断：是 HTML 文档页面即可。
+// 真正的唯一性由「凭据签名通过」保证，页面结构只作为辅助特征。
+function looksLikeDshPage(html) {
+  if (!html) return false;
+  if (/<div[^>]+id=["'](?:root|app|__next)["']/i.test(html)) return true;
+  return /<!doctype\s+html|<html[\s>]/i.test(html) && /<(?:div|script|body)[\s>]/i.test(html);
+}
+
+/**
+ * 探测单个 loopback 端口是否为桌面 DSH Web。
+ * 返回结构化结果（即使失败也带原因），供发现逻辑与诊断脚本共用。
+ *
+ * 判据与认证文案无关：
+ *   1) 裸请求返回 401/403（需要认证）；
+ *   2) 用凭据 secret 签发的 cookie 能让同一个请求变成 200；
+ *   3) 返回内容是 HTML 页面。
+ * 只有持有同一把 secret 的 DSH Web 才能同时满足，文案/标题怎么变都不影响。
+ */
+export async function probeDesktopWebPort(port, secret, { timeoutMs = 1200 } = {}) {
   const authority = `127.0.0.1:${port}`;
+  const url = `http://${authority}/`;
+  const result = {
+    port, authority, bareStatus: null, authedStatus: null,
+    title: '', challenge: '', verified: false, reason: '',
+  };
   try {
-    const bare = await fetch(`http://${authority}/`, {
+    const bare = await fetch(url, {
       headers: { host: authority }, redirect: 'manual', signal: AbortSignal.timeout(timeoutMs),
     });
-    if (bare.status !== 401) return null;
-    const body = await bare.text();
-    if (!AUTH_HINT.test(body)) return null;
-    if (!secret) return { port, authority, verified: false };
+    result.bareStatus = bare.status;
+    const bareBody = await bare.text();
+    result.challenge = titleOf(bareBody) || (AUTH_HINT.test(bareBody) ? 'auth-challenge' : '');
+
+    if (bare.status !== 401 && bare.status !== 403) {
+      result.reason = 'not-auth-required';
+      return result;
+    }
+    if (!secret) { result.reason = 'no-secret'; return result; }
+
     const cookie = signDesktopCookie(secret, authority);
-    const authed = await fetch(`http://${authority}/`, {
+    const authed = await fetch(url, {
       headers: { host: authority, cookie }, redirect: 'manual', signal: AbortSignal.timeout(timeoutMs),
     });
-    if (authed.status !== 200) return null;
+    result.authedStatus = authed.status;
+    if (authed.status !== 200) {
+      // 关键诊断：端口需要认证，但我们的密钥签名被拒 → 多半是 DSH 换了认证协议，不是文案问题。
+      result.reason = 'auth-rejected';
+      return result;
+    }
     const html = await authed.text();
-    if (!/<div[^>]+id=["']root["']/.test(html)) return null;
-    return { port, authority, verified: true };
-  } catch { return null; }
+    result.title = titleOf(html);
+    if (!looksLikeDshPage(html)) { result.reason = 'not-dsh-page'; return result; }
+    result.verified = true;
+    result.reason = 'verified';
+    return result;
+  } catch (err) {
+    result.reason = `error:${err?.name || 'unknown'}`;
+    return result;
+  }
 }
 
 /**
  * 发现桌面 DSH 的 Web 端口。桌面进程每次启动会随机选端口，
- * 因此按「本机监听端口 + DSH Web 认证特征」识别，而不是写死端口。
+ * 因此按「本机监听端口 + 凭据签名验证」识别，不写死端口、不看认证文案。
  */
 export async function discoverDesktopWeb({ home, secret, excludePorts = [], log = () => {} } = {}) {
   const key = secret || (home ? await readBrowserSecret(home).catch(() => null) : null);
   if (!key) { log('dsh-link: 未找到 DSH 浏览器会话密钥'); return null; }
-  const candidates = (await listeningLoopbackPorts()).filter((p) => !excludePorts.includes(p));
+  const candidates = (await listListeningPorts()).filter((p) => !excludePorts.includes(p));
   // 桌面 DSH 通常是较高端口，先试高位以提高命中速度；并发限制避免瞬时打开太多连接。
   const ordered = [...candidates].sort((a, b) => b - a);
+  const rejected = [];
   for (let i = 0; i < ordered.length; i += 12) {
     const batch = ordered.slice(i, i + 12);
-    const results = await Promise.all(batch.map((p) => probePort(p, key)));
-    const hit = results.find((r) => r && r.verified);
+    const results = await Promise.all(batch.map((p) => probeDesktopWebPort(p, key)));
+    const hit = results.find((r) => r.verified);
     if (hit) { log(`dsh-link: 已发现桌面 DSH Web :${hit.port}`); return { ...hit, secret: key }; }
+    rejected.push(...results.filter((r) => r.reason === 'auth-rejected'));
+  }
+  if (rejected.length) {
+    log(`dsh-link: 端口 ${rejected.map((r) => ':' + r.port).join(', ')} 需要认证但拒绝当前密钥，DSH 可能升级了认证协议`);
   }
   log('dsh-link: 未发现可用的桌面 DSH Web');
   return null;
@@ -127,7 +183,7 @@ export async function discoverDesktopWeb({ home, secret, excludePorts = [], log 
 /** 校验当前端口是否仍是桌面 DSH Web；用于后台自动跟随端口变化。 */
 export async function verifyDesktopWeb(port, secret, { timeoutMs = 1000 } = {}) {
   if (!port || !secret) return false;
-  return !!(await probePort(port, secret, { timeoutMs }));
+  return (await probeDesktopWebPort(port, secret, { timeoutMs })).verified;
 }
 
 /** 列出候选 home 下可发现的资源，仅用于诊断（不输出密钥）。 */
