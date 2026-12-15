@@ -14,14 +14,18 @@ const URL_RE = /https:\/\/[a-z0-9-]+\.trycloudflare\.com/i;
 function safeOutput(text, secret = '') {
   let lines = String(text || '').replace(/\r/g, '\n').split('\n').map((x) => x.trim()).filter(Boolean);
   if (secret) lines = lines.map((x) => x.split(secret).join('***'));
-  return lines.slice(-6).join(' | ').slice(0, 500);
+  // cloudflared 免责声明是超长的一行，从头部截断会把真正的错误行挤掉；保留尾部。
+  return lines.slice(-6).join(' | ').slice(-500);
 }
 
 function explainFailure(text, code, secret = '') {
-  const detail = safeOutput(text, secret);
-  if (/status\s*429|429\s*(?:too many requests|rate)/i.test(detail)) {
+  // 关键错误（如 429）必须基于完整输出判断，不能依赖被截断的展示文本。
+  const raw = String(text || '').replace(/\r/g, '\n');
+  const masked = secret ? raw.split(secret).join('***') : raw;
+  if (/status\s*429|429\s*(?:too many requests|rate)/i.test(masked)) {
     return 'Cloudflare 快速隧道申请被限流（HTTP 429），请稍后再试；频繁开关会触发，长期公网访问建议配置命名隧道。';
   }
+  const detail = safeOutput(masked);
   if (/permission denied|access is denied|cannot run|not recognized/i.test(detail)) {
     return `cloudflared 无法启动：${detail || code}`;
   }

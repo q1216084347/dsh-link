@@ -241,7 +241,12 @@ test('cloudflare rate limit is reported with an actionable message', async () =>
   try {
     await manager.start({ mode: 'quick', wait: false });
     await sleep(20);
-    child.stderr.emit('data', Buffer.from('quick tunnel provisioning failed with status 429'));
+    // 模拟 cloudflared 真实输出：超长免责声明在前、429 在最后一行。
+    // 展示文本从头部截断时，429 会被免责声明挤掉，必须仍识别出限流。
+    const disclaimer = `Thank you for trying Cloudflare Tunnel. ${'x'.repeat(600)}`;
+    child.stderr.emit('data', Buffer.from(
+      `${disclaimer}\nRequesting new quick Tunnel on trycloudflare.com...\nquick tunnel provisioning failed with status 429`,
+    ));
     child.emit('exit', 1);
     await sleep(50);
     assert.equal(manager.status().phase, 'failed');
