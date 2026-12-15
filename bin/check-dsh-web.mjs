@@ -49,7 +49,7 @@ const HELP = `DSH Web 兼容性检查
 
 const REASON_TEXT = {
   verified: '凭据签名通过 + HTML 页面，网关可自动识别',
-  'auth-rejected': '端口需要认证，但当前密钥签名被拒 —— DSH 可能改了认证协议',
+  'auth-rejected': '端口需要认证，但当前密钥签名被拒 —— DSH 可能正在重启，或改了认证协议',
   'no-secret': '未找到会话密钥',
   'not-auth-required': '裸请求无需认证（不是 DSH Web 未登录态）',
   'not-dsh-page': '签名通过但返回的不是 HTML 页面',
@@ -90,8 +90,8 @@ function humanReport({ home, secret, candidates, results, found, suspicious, con
       console.log(`  :${item.port}  裸=${item.bareStatus} 签名后=${item.authedStatus}`);
     }
     console.log('');
-    console.log('这通常是 DSH 升级了浏览器会话 cookie 协议，而不是文案变化。');
-    console.log('需要更新 src/desktop-web.js 的 signDesktopCookie 后重新部署网关。');
+    console.log('常见原因是 DSH 正在重启、凭据尚未写完，或确实改了 cookie 协议。');
+    console.log('网关会自动重读凭据并快速重试；若持续失败，才需要更新 src/desktop-web.js 的 signDesktopCookie。');
   } else {
     console.log('[未识别] 本机没有发现桌面 DSH Web。');
     const actionable = results.filter((r) => r.reason !== 'not-auth-required' && r.reason !== 'verified');
@@ -108,7 +108,7 @@ function humanReport({ home, secret, candidates, results, found, suspicious, con
   console.log('');
   const conclusionLine = {
     compatible: '结论：兼容。网关会自动跟随新的端口与文案，无需改代码。',
-    'protocol-changed': '结论：疑似认证协议变化，需要更新签名实现。',
+    'protocol-changed': '结论：签名被拒且重试无效，可能是认证协议变化（或 DSH 尚未就绪）。',
     'not-running': '结论：未发现桌面 DSH Web，请先确认它已启动。',
     'no-secret': '结论：缺少会话密钥，请检查 DSH 配置目录。',
   }[conclusion];

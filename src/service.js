@@ -80,24 +80,45 @@ export function createDshLinkService({
   // 端口随桌面进程启动而变，这里维护一个可自动重发现的上游解析器。
   let desktopWeb = null;       // { port, authority, secret }
   let desktopTimer = null;
+  let desktopRetryTimer = null;
+  let desktopRetryCount = 0;
   let desktopReady = false;
   const fallbackPort = dshPort;
 
   function activeDshPort() { return desktopWeb?.port || fallbackPort; }
 
+  // DSH 重启时可能比网关晚几十秒才写好凭据/启动 Web。失败后先快速重试几次，
+  // 而不是干等 20 秒定时轮询——否则用户会看到一段 ECONNREFUSED 空窗。
+  function clearQuickRetry() {
+    if (desktopRetryTimer) { clearTimeout(desktopRetryTimer); desktopRetryTimer = null; }
+    desktopRetryCount = 0;
+  }
+
+  function scheduleQuickRetry() {
+    if (desktopRetryTimer || desktopRetryCount >= 5) return;
+    desktopRetryCount += 1;
+    const delay = desktopRetryCount <= 2 ? 2000 : 4000;
+    desktopRetryTimer = setTimeout(() => {
+      desktopRetryTimer = null;
+      void resolveDesktopWeb().catch((err) => log(`dsh-link: 快速重发现桌面 Web 失败 ${err?.message || err}`));
+    }, delay);
+    desktopRetryTimer.unref?.();
+  }
+
   async function resolveDesktopWeb() {
     if (!desktop) return false;
     if (desktopResolver) {
       const injected = await desktopResolver();
-      if (!injected) { desktopReady = false; return false; }
+      if (!injected) { desktopReady = false; scheduleQuickRetry(); return false; }
       desktopWeb = { port: injected.port, authority: injected.authority || `127.0.0.1:${injected.port}`, secret: injected.secret };
       desktopReady = true;
+      clearQuickRetry();
       return true;
     }
     // 桌面进程重启可能更换浏览器会话密钥，凭据文件是权威来源，每次重发现都重读，
     // 不能一直复用缓存的旧 secret，否则重签的 cookie 会持续被上游判为 401。
     const secret = await readBrowserSecret(home).catch(() => null) || desktopWeb?.secret || null;
-    if (!secret) { log('dsh-link: 桌面直连缺少浏览器会话密钥'); return false; }
+    if (!secret) { log('dsh-link: 桌面直连缺少浏览器会话密钥'); scheduleQuickRetry(); return false; }
     // 现有端口仍有效时直接复用，避免每次请求都扫端口。
     if (desktopWeb?.port && await verifyDesktopWeb(desktopWeb.port, secret)) {
       // 关键：必须用这次读到的 secret 刷新缓存。桌面进程重启会更换浏览器会话密钥，
@@ -105,16 +126,19 @@ export function createDshLinkService({
       // 上游会持续返回「dsh web authentication required」，401 重试也永远无法恢复。
       desktopWeb = { ...desktopWeb, secret };
       desktopReady = true;
+      clearQuickRetry();
       return true;
     }
     const found = await discoverDesktopWeb({ home, secret, excludePorts: [listenPort], log });
     if (found && found.verified && found.secret) {
       desktopWeb = { port: found.port, authority: found.authority, secret: found.secret };
       desktopReady = true;
+      clearQuickRetry();
       log(`dsh-link: 桌面直连已就绪 :${found.port}（与桌面界面同进程，实时同步）`);
       return true;
     }
     desktopReady = false;
+    scheduleQuickRetry();
     return false;
   }
 
@@ -511,6 +535,7 @@ export function createDshLinkService({
     disposed = true;
     if (cooldownTimer) { clearTimeout(cooldownTimer); cooldownTimer = null; }
     if (desktopTimer) { clearInterval(desktopTimer); desktopTimer = null; }
+    if (desktopRetryTimer) { clearTimeout(desktopRetryTimer); desktopRetryTimer = null; }
     try {
       if (proxy) {
         // 强制释放残留的 WebSocket/keep-alive 连接，避免关闭时长时间等待。

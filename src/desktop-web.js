@@ -160,21 +160,40 @@ export async function probeDesktopWebPort(port, secret, { timeoutMs = 1200 } = {
  * 因此按「本机监听端口 + 凭据签名验证」识别，不写死端口、不看认证文案。
  */
 export async function discoverDesktopWeb({ home, secret, excludePorts = [], log = () => {} } = {}) {
-  const key = secret || (home ? await readBrowserSecret(home).catch(() => null) : null);
+  let key = secret || (home ? await readBrowserSecret(home).catch(() => null) : null);
   if (!key) { log('dsh-link: 未找到 DSH 浏览器会话密钥'); return null; }
   const candidates = (await listListeningPorts()).filter((p) => !excludePorts.includes(p));
   // 桌面 DSH 通常是较高端口，先试高位以提高命中速度；并发限制避免瞬时打开太多连接。
   const ordered = [...candidates].sort((a, b) => b - a);
-  const rejected = [];
-  for (let i = 0; i < ordered.length; i += 12) {
-    const batch = ordered.slice(i, i + 12);
-    const results = await Promise.all(batch.map((p) => probeDesktopWebPort(p, key)));
-    const hit = results.find((r) => r.verified);
-    if (hit) { log(`dsh-link: 已发现桌面 DSH Web :${hit.port}`); return { ...hit, secret: key }; }
-    rejected.push(...results.filter((r) => r.reason === 'auth-rejected'));
+
+  let rejected = [];
+  // DSH 重启/升级时会更换会话密钥，且凭据文件可能比新端口晚写入（网关先就绪的竞态）。
+  // 若端口需要认证但拒绝当前密钥，重读凭据并用新密钥再试，别急着判定「认证协议升级」。
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    rejected = [];
+    for (let i = 0; i < ordered.length; i += 12) {
+      const batch = ordered.slice(i, i + 12);
+      const results = await Promise.all(batch.map((p) => probeDesktopWebPort(p, key)));
+      const hit = results.find((r) => r.verified);
+      if (hit) { log(`dsh-link: 已发现桌面 DSH Web :${hit.port}`); return { ...hit, secret: key }; }
+      rejected.push(...results.filter((r) => r.reason === 'auth-rejected'));
+    }
+    if (!rejected.length || !home) break;
+
+    const fresh = await readBrowserSecret(home).catch(() => null);
+    if (fresh && !fresh.equals(key)) {
+      log('dsh-link: 检测到 DSH 会话密钥已更新，用新密钥重新发现');
+      key = fresh;
+      continue;
+    }
+    // 密钥暂时没变，可能 DSH 还在写凭据，短等后再确认一次。
+    if (attempt < 2) await new Promise((resolve) => setTimeout(resolve, 600));
+    const later = await readBrowserSecret(home).catch(() => null);
+    if (later && !later.equals(key)) { key = later; continue; }
+    break;
   }
   if (rejected.length) {
-    log(`dsh-link: 端口 ${rejected.map((r) => ':' + r.port).join(', ')} 需要认证但拒绝当前密钥，DSH 可能升级了认证协议`);
+    log(`dsh-link: 端口 ${rejected.map((r) => ':' + r.port).join(', ')} 需要认证但拒绝当前密钥（DSH 可能正在重启，或升级了认证协议）`);
   }
   log('dsh-link: 未发现可用的桌面 DSH Web');
   return null;
