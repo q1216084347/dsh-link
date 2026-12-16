@@ -21,7 +21,7 @@ import {
 } from '../src/desktop-web.js';
 
 function parseArgs(argv) {
-  const out = { home: null, port: null, json: false, timeoutMs: 1200 };
+  const out = { home: null, port: null, json: false, timeoutMs: 2500, retries: 2 };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === '--json') out.json = true;
@@ -41,7 +41,7 @@ const HELP = `DSH Web 兼容性检查
 选项:
   --home <路径>    DSH 配置目录，默认 $DSH_HOME 或 ${join(homedir(), '.dsh')}
   --port <端口>    只检查指定端口（最快）
-  --timeout <毫秒> 单次探测超时，默认 1200
+  --timeout <毫秒> 单次探测超时，默认 2500
   --json           输出 JSON，便于脚本/自动化使用
   -h, --help       显示帮助
 
@@ -50,6 +50,7 @@ const HELP = `DSH Web 兼容性检查
 const REASON_TEXT = {
   verified: '凭据签名通过 + HTML 页面，网关可自动识别',
   'auth-rejected': '端口需要认证，但当前密钥签名被拒 —— DSH 可能正在重启，或改了认证协议',
+  'non-dsh-challenge': '返回 JSON/纯文本 401，是其它本机服务，不是 DSH Web（已忽略）',
   'no-secret': '未找到会话密钥',
   'not-auth-required': '裸请求无需认证（不是 DSH Web 未登录态）',
   'not-dsh-page': '签名通过但返回的不是 HTML 页面',
@@ -61,11 +62,11 @@ function reasonText(reason) {
   return reason || '未知原因';
 }
 
-async function probePorts(ports, secret, timeoutMs) {
+async function probePorts(ports, secret, timeoutMs, retries) {
   const results = [];
   for (let i = 0; i < ports.length; i += 12) {
     const batch = ports.slice(i, i + 12);
-    results.push(...await Promise.all(batch.map((p) => probeDesktopWebPort(p, secret, { timeoutMs }))));
+    results.push(...await Promise.all(batch.map((p) => probeDesktopWebPort(p, secret, { timeoutMs, retries }))));
   }
   return results;
 }
@@ -131,7 +132,7 @@ async function main() {
     candidates = await listListeningPorts();
   }
 
-  const results = secret ? await probePorts(candidates, secret, args.timeoutMs) : [];
+  const results = secret ? await probePorts(candidates, secret, args.timeoutMs, args.retries) : [];
   const found = results.find((r) => r.verified) || null;
   const suspicious = results.filter((r) => r.reason === 'auth-rejected');
 

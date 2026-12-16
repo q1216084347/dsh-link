@@ -94,6 +94,15 @@ function titleOf(html) {
   return (String(html).match(/<title[^>]*>([^<]*)<\/title>/i) || [])[1]?.trim() || '';
 }
 
+// 本机常有多个无关服务（WorkBuddy daemon、editor_sdk 等）同样返回 401，
+// 但它们是 JSON / 纯文本 API 错误，不是 DSH Web 的 HTML 认证页。
+// 只有「已知认证文案」或「HTML 页面」才算疑似 DSH Web；否则不得计入
+// 「密钥被拒」，避免误导日志和无意义的凭据重读重试。
+function looksLikeDshChallenge(contentType, body) {
+  if (AUTH_HINT.test(body)) return true;
+  return String(contentType || '').toLowerCase().includes('html');
+}
+
 // 前端挂载点会随框架升级变化（root / app / ...），做宽松判断：是 HTML 文档页面即可。
 // 真正的唯一性由「凭据签名通过」保证，页面结构只作为辅助特征。
 function looksLikeDshPage(html) {
@@ -112,16 +121,16 @@ function looksLikeDshPage(html) {
  *   3) 返回内容是 HTML 页面。
  * 只有持有同一把 secret 的 DSH Web 才能同时满足，文案/标题怎么变都不影响。
  */
-export async function probeDesktopWebPort(port, secret, { timeoutMs = 1200 } = {}) {
+export async function probeDesktopWebPort(port, secret, { timeoutMs = 1200, retries = 0, _attempt = 0 } = {}) {
   const authority = `127.0.0.1:${port}`;
   const url = `http://${authority}/`;
   const result = {
     port, authority, bareStatus: null, authedStatus: null,
-    title: '', challenge: '', verified: false, reason: '',
+    title: '', challenge: '', verified: false, reason: '', isHtmlChallenge: false,
   };
   try {
     const bare = await fetch(url, {
-      headers: { host: authority }, redirect: 'manual', signal: AbortSignal.timeout(timeoutMs),
+      headers: { host: authority, 'user-agent': 'dsh-link-probe' }, redirect: 'manual', signal: AbortSignal.timeout(timeoutMs),
     });
     result.bareStatus = bare.status;
     const bareBody = await bare.text();
@@ -131,15 +140,21 @@ export async function probeDesktopWebPort(port, secret, { timeoutMs = 1200 } = {
       result.reason = 'not-auth-required';
       return result;
     }
+    // 关键过滤：本机其它服务（WorkBuddy daemon / editor_sdk 等）也常返回 401，
+    // 但它们是 JSON/纯文本，不是 DSH 的 HTML 认证页。这类端口即使签名后仍 401，
+    // 也绝不能计入「密钥被拒」，否则发现逻辑会误报「DSH 升级了认证协议」。
+    // 真正丢失密钥的 DSH Web 裸请求是 HTML 认证页，可被下面判据捕获。
+    result.isHtmlChallenge = looksLikeDshChallenge(bare.headers.get('content-type'), bareBody);
+    if (!result.isHtmlChallenge) { result.reason = 'non-dsh-challenge'; return result; }
     if (!secret) { result.reason = 'no-secret'; return result; }
 
     const cookie = signDesktopCookie(secret, authority);
     const authed = await fetch(url, {
-      headers: { host: authority, cookie }, redirect: 'manual', signal: AbortSignal.timeout(timeoutMs),
+      headers: { host: authority, cookie, 'user-agent': 'dsh-link-probe' }, redirect: 'manual', signal: AbortSignal.timeout(timeoutMs),
     });
     result.authedStatus = authed.status;
     if (authed.status !== 200) {
-      // 关键诊断：端口需要认证，但我们的密钥签名被拒 → 多半是 DSH 换了认证协议，不是文案问题。
+      // 诊断：HTML 认证页 + 我们的密钥签名被拒 → 多半是 DSH 换了认证协议或正在重启写凭据。
       result.reason = 'auth-rejected';
       return result;
     }
@@ -150,6 +165,14 @@ export async function probeDesktopWebPort(port, secret, { timeoutMs = 1200 } = {
     result.reason = 'verified';
     return result;
   } catch (err) {
+    // 本机 DSH Web 在负载高时会偶发超时 / ECONNRESET（实测 3 次里 1 次）。
+    // 这类是瞬态错误，不是「未发现」：短暂退避后重探一次，避免误判并减少网关抖动。
+    const transient = /TimeoutError|ECONNRESET|ECONNREFUSED|EPIPE|ETIMEDOUT|UND_ERR_SOCKET/i
+      .test(`${err?.name || ''} ${err?.code || ''} ${err?.cause?.code || ''}`);
+    if (transient && _attempt < retries) {
+      await new Promise((resolve) => setTimeout(resolve, 120 * (_attempt + 1)));
+      return probeDesktopWebPort(port, secret, { timeoutMs, retries, _attempt: _attempt + 1 });
+    }
     result.reason = `error:${err?.name || 'unknown'}`;
     return result;
   }
@@ -200,9 +223,9 @@ export async function discoverDesktopWeb({ home, secret, excludePorts = [], log 
 }
 
 /** 校验当前端口是否仍是桌面 DSH Web；用于后台自动跟随端口变化。 */
-export async function verifyDesktopWeb(port, secret, { timeoutMs = 1000 } = {}) {
+export async function verifyDesktopWeb(port, secret, { timeoutMs = 2500, retries = 2 } = {}) {
   if (!port || !secret) return false;
-  return (await probeDesktopWebPort(port, secret, { timeoutMs })).verified;
+  return (await probeDesktopWebPort(port, secret, { timeoutMs, retries })).verified;
 }
 
 /** 列出候选 home 下可发现的资源，仅用于诊断（不输出密钥）。 */

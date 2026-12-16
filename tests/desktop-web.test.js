@@ -123,6 +123,68 @@ test('probeDesktopWebPort skips ports that do not require authentication', async
   }
 });
 
+// 本机其它服务（WorkBuddy daemon / editor_sdk 等）也常返回 401，但内容是
+// JSON 或纯文本，不是 DSH 的 HTML 认证页。它们绝不能被当成「疑似 DSH Web
+// 但密钥被拒」，否则 discoverDesktopWeb 会打出误导性的「DSH 升级了认证协议」日志。
+test('probeDesktopWebPort ignores non-HTML 401 endpoints from other local services', async () => {
+  const cases = [
+    { port: 13530, contentType: 'application/json', body: '{"error":"Unauthorized: invalid or missing token","ok":false}' },
+    { port: 13531, contentType: 'text/plain', body: '' },
+  ];
+  const servers = [];
+  for (const { port, contentType, body } of cases) {
+    const server = createServer((_req, res) => {
+      res.writeHead(401, { 'content-type': contentType });
+      res.end(body);
+    });
+    await new Promise((resolve) => server.listen(port, '127.0.0.1', resolve));
+    servers.push(server);
+  }
+  try {
+    for (const { port } of cases) {
+      const result = await probeDesktopWebPort(port, Buffer.alloc(32, 47));
+      assert.equal(result.verified, false);
+      assert.equal(result.bareStatus, 401);
+      assert.equal(result.reason, 'non-dsh-challenge', 'non-HTML 401 must not be blamed on a DSH key mismatch');
+    }
+  } finally {
+    for (const server of servers) await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+// DSH Web 在负载高时会偶发 ECONNRESET / 超时（实测 3 次里 1 次）。
+// 探测必须对这类瞬态错误重试，否则网关状态会在 ready/false 间抖动，
+// 并打出「未发现可用的桌面 DSH Web / upstream error ECONNRESET」。
+test('probeDesktopWebPort retries a transient ECONNRESET instead of giving up', async () => {
+  const port = 13932;
+  const secret = Buffer.alloc(32, 48);
+  let firstBare = true;
+  const server = createServer((req, res) => {
+    if (firstBare) {
+      firstBare = false;
+      req.socket.destroy(); // 模拟 DSH 忙时瞬时断开
+      return;
+    }
+    const cookie = String(req.headers.cookie || '');
+    const valid = cookie.includes('dsh-auth-');
+    if (!valid) {
+      res.writeHead(401, { 'content-type': 'text/html; charset=utf-8' });
+      res.end('<!doctype html><title>Connect to this Host</title>');
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'text/html' });
+    res.end('<!doctype html><title>DSH</title><div id="root">ok</div>');
+  });
+  await new Promise((resolve) => server.listen(port, '127.0.0.1', resolve));
+  try {
+    const result = await probeDesktopWebPort(port, secret, { timeoutMs: 1000, retries: 2 });
+    assert.equal(result.verified, true, 'transient reset must be retried and still discover DSH Web');
+    assert.equal(result.reason, 'verified');
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
 // 复现启动竞态：网关启动时拿到的是旧密钥，而 DSH 随后才把新密钥写进凭据文件。
 // 发现逻辑必须重读凭据文件并用新密钥重试，否则会把瞬态误报成「认证协议升级」。
 test('discoverDesktopWeb refreshes a stale secret from credentials before giving up', async () => {
