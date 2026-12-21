@@ -346,11 +346,18 @@ export function createRateLimiter({
   perIpAttackThreshold = 5,
   onAttack = () => {},
 } = {}) {
-  const failures = new Map();
-  const locks = new Map();
+  // 所有计数都按入口隔离：LAN 的爆破不能锁住公网，公网爆破也不能影响局域网。
+  const failuresByKind = new Map();
+  const locksByKind = new Map();
+  const globalLocksByKind = new Map();
   const globalByKind = new Map();
   const attackByKind = new Map();
-  let global = { count: 0, start: 0, until: 0 };
+
+  function mapFor(map, kind) {
+    let bucket = map.get(kind);
+    if (!bucket) { bucket = new Map(); map.set(kind, bucket); }
+    return bucket;
+  }
 
   function recordAttack(ip, kind) {
     const now = Date.now();
@@ -360,7 +367,7 @@ export function createRateLimiter({
       attackByKind.set(kind, attack);
     }
     attack.count += 1;
-    const rec = failures.get(ip);
+    const rec = mapFor(failuresByKind, kind).get(ip);
     const perIp = rec && now - rec.start <= windowMs ? rec.count : 0;
     const bucket = globalByKind.get(kind);
     const globalCount = bucket && now - bucket.start <= attackWindowMs ? bucket.count : 0;
@@ -374,20 +381,28 @@ export function createRateLimiter({
   }
 
   return {
-    status(ip) {
+    status(ip, kind = 'lan') {
       const now = Date.now();
-      if (global.until > now) return { locked: true, retryAfter: Math.ceil((global.until - now) / 1000) };
-      const until = locks.get(ip) ?? 0;
+      const global = globalLocksByKind.get(kind);
+      if (global && global.until > now) {
+        return { locked: true, retryAfter: Math.ceil((global.until - now) / 1000) };
+      }
+      const until = locksByKind.get(kind)?.get(ip) ?? 0;
       if (until > now) return { locked: true, retryAfter: Math.ceil((until - now) / 1000) };
       return { locked: false, retryAfter: 0 };
     },
     record(ip, kind = 'lan') {
       const now = Date.now();
+      const failures = mapFor(failuresByKind, kind);
+      const locks = mapFor(locksByKind, kind);
       let rec = failures.get(ip);
       if (!rec || now - rec.start > windowMs) rec = { count: 0, start: now };
       rec.count += 1;
       failures.set(ip, rec);
-      if (now - global.start > windowMs) global = { count: 0, start: now, until: global.until };
+      let global = globalLocksByKind.get(kind);
+      if (!global || now - global.start > windowMs) {
+        global = { count: 0, start: now, until: global?.until || 0 };
+      }
       global.count += 1;
       let bucket = globalByKind.get(kind);
       if (!bucket || now - bucket.start > attackWindowMs) {
@@ -397,6 +412,7 @@ export function createRateLimiter({
       bucket.count += 1;
       if (rec.count >= maxFailures) locks.set(ip, now + lockMs);
       if (global.count >= globalMax) global.until = now + globalLockMs;
+      globalLocksByKind.set(kind, global);
       recordAttack(ip, kind);
       if (failures.size > 2000) {
         for (const [k, v] of failures) if (now - v.start > windowMs) failures.delete(k);
@@ -404,8 +420,14 @@ export function createRateLimiter({
       if (globalByKind.size > 32) {
         for (const [k, v] of globalByKind) if (now - v.start > attackWindowMs) globalByKind.delete(k);
       }
+      if (globalLocksByKind.size > 32) {
+        for (const [k, v] of globalLocksByKind) if (now - v.start > windowMs) globalLocksByKind.delete(k);
+      }
     },
-    clear(ip) { failures.delete(ip); locks.delete(ip); },
+    clear(ip, kind = 'lan') {
+      failuresByKind.get(kind)?.delete(ip);
+      locksByKind.get(kind)?.delete(ip);
+    },
   };
 }
 

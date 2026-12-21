@@ -144,7 +144,7 @@ window.__ModuleLoader__.load({
       function act(endpoint, payload) {
         setBusy(true);
         call(endpoint, payload).then(function (next) {
-          setStatus(next); if (next && next.pin) setCustom(next.pin); setBusy(false); notify('已更新');
+          setStatus(next); setBusy(false); notify('已更新');
         }).catch(function (e) { setError(e.message); setBusy(false); notify('操作失败：' + e.message); });
       }
 

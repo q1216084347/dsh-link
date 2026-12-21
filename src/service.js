@@ -216,12 +216,16 @@ export function createDshLinkService({
     });
     log(`dsh-link: 公网入口疑似爆破，已隔离公网并轮换密码（来源 ${detail.ip || '-'}）`);
     try { await tunnel.stop({ wait: false, delayMs: 900 }); } catch { /* 隧道可能未启动 */ }
+    // 攻击隔离必须让旧会话立即失效：先 bump 代数再换密码。
+    // 快速隧道启动时的自动轮换不 bump，避免把正常登录用户踢下线。
+    settings.bumpCredentialEpoch('public');
     settings.rotatePublicPin();
     if (cooldownTimer) clearTimeout(cooldownTimer);
     cooldownTimer = setTimeout(async () => {
       cooldownTimer = null;
       try {
         await tunnel.start({ wait: false });
+        settings.bumpCredentialEpoch('public');
         settings.rotatePublicPin();
         settings.clearSecurityLock();
         log('dsh-link: 公网入口已自动恢复，密码再次轮换');
@@ -291,7 +295,7 @@ export function createDshLinkService({
           return;
         }
         if (req.method !== 'POST') { json(405, { error: 'method-not-allowed' }); return; }
-        const guard = limiter?.status(ip) || { locked: false, retryAfter: 0 };
+        const guard = limiter?.status(ip, kind || 'lan') || { locked: false, retryAfter: 0 };
         if (guard.locked) {
           json(429, { error: 'locked', retryAfter: guard.retryAfter }, { 'retry-after': String(guard.retryAfter) });
           return;
@@ -301,7 +305,7 @@ export function createDshLinkService({
           body += chunk;
           if (body.length > 1024) { req.destroy(); return; }
         }
-        const final = limiter?.status(ip) || guard;
+        const final = limiter?.status(ip, kind || 'lan') || guard;
         if (final.locked) {
           json(429, { error: 'locked', retryAfter: final.retryAfter }, { 'retry-after': String(final.retryAfter) });
           return;
@@ -309,7 +313,7 @@ export function createDshLinkService({
         let submitted = '';
         try { submitted = new URLSearchParams(body).get('token') || ''; } catch { /* ignore */ }
         if (checkPin(submitted, { host, settings })) {
-          limiter?.clear(ip);
+          limiter?.clear(ip, kind || 'lan');
           json(200, { ok: true });
         } else {
           // 必须带上真实入口：公网配对失败要计入公网攻击阈值，否则公网爆破
@@ -444,6 +448,7 @@ export function createDshLinkService({
       s.lanPin = '';
       s.lanUrl = null;
       s.lanQr = null;
+      s.lanAddresses = [];
     }
     if (includeQr) {
       if (sensitive && lanLocal && lanUrl) s.lanQr = await qrDataUrl(lanUrl);
@@ -492,7 +497,8 @@ export function createDshLinkService({
         }
         case LINK_ENDPOINTS.reset: {
           if (payload.confirm !== true) return fail('重置需要确认');
-          tunnel.stop();
+          // 请求可能正从公网隧道进来：延迟断连，先保证 RPC 响应能送达。
+          await tunnel.stop({ wait: false, delayMs: 900 });
           return ok({ ...settings.reset(), ...(await status(true, sensitive, lanLocal)) });
         }
         default: return fail(`Unknown endpoint: ${endpoint}`);
@@ -594,7 +600,9 @@ function adminHtml(s, sensitive = true, lanLocal = true) {
   const pill = (on, label) => `<span class="pill ${on ? 'on' : 'off'}"><i></i>${label}</span>`;
   const post = (name, body) => `act(${js(name)}, ${js(body)})`;
   const ask = (msg, name, body) => `ask(${js(msg)}, ${js(name)}, ${js(body)})`;
-  const addresses = s.lanAddresses.length ? s.lanAddresses.map((x) => `<code>${esc(typeof x === 'string' ? x : x.address)}</code>`).join(' ') : '<span class="muted">未检测到局域网地址</span>';
+  const addresses = !lanLocal
+    ? '<span class="muted">局域网地址仅在本机控制台可见</span>'
+    : s.lanAddresses.length ? s.lanAddresses.map((x) => `<code>${esc(typeof x === 'string' ? x : x.address)}</code>`).join(' ') : '<span class="muted">未检测到局域网地址</span>';
   const tunnelPhase = String(s.tunnel?.phase || 'stopped');
   const phaseText = {
     idle: '未连接', stopped: '未连接', downloading: '正在下载公网组件…',

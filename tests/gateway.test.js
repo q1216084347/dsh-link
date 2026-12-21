@@ -708,6 +708,7 @@ test('public guesses isolate the tunnel only and next start rotates all PINs', a
   settings.setTunnelConfig({ mode: 'named', hostname: 'demo.example.com' });
   settings.setLanAuthEnabled(true);
   const before = { lan: settings.getLanPin(), public: settings.getPublicPin() };
+  const epochBeforeAttack = settings.getCredentialEpoch('public');
   const attacks = [];
   const service = createDshLinkService({
     home, port, dshPort, settings,
@@ -733,6 +734,8 @@ test('public guesses isolate the tunnel only and next start rotates all PINs', a
     }
     assert.equal(service.proxyRunning, true, 'public attack must not kill the local console');
     assert.notEqual(settings.getPublicPin(), before.public, 'public PIN rotates immediately');
+    assert.ok(Number(settings.getCredentialEpoch('public')) > Number(epochBeforeAttack),
+      'attack isolation must invalidate existing public sessions');
     assert.equal(settings.getLanPin(), before.lan, 'LAN PIN stays unchanged');
     assert.equal(settings.getSecurityLock()?.scope, 'public');
   } finally {
@@ -835,7 +838,8 @@ test('LAN password is local-only across admin, status, RPC and plugin RPC', asyn
     assert.equal(remote.lanPin, '');
     assert.equal(remote.lanUrl, null);
     assert.equal(remote.lanQr, null);
-    assert.equal(remote.lanAddresses.length > 0, true, 'addresses stay for diagnostics');
+    assert.equal(remote.lanAddresses.length, 0, 'LAN addresses are local-only');
+    assert.doesNotMatch(admin.text(), /192\.168\./, 'LAN console must not leak internal addresses');
 
     const rpc = await rawRequest(port, '/dsh-link/rpc', {
       host: lanHost, headers: { cookie, 'content-type': 'application/json' }, method: 'POST',
@@ -942,6 +946,21 @@ test('attack counters are isolated per entry point', () => {
   assert.ok(!seen.includes('lan'));
 });
 
+test('rate limiter locks are isolated per entry point', () => {
+  const limiter = createRateLimiter({
+    maxFailures: 100, globalMax: 3, globalLockMs: 60_000,
+    attackThreshold: 999, perIpAttackThreshold: 999,
+  });
+  const lanIp = '10.1.1.1';
+  const publicIp = '203.0.113.7';
+  for (let i = 0; i < 3; i += 1) limiter.record(lanIp, 'lan');
+  assert.equal(limiter.status(lanIp, 'lan').locked, true, 'LAN global lock still bans its own source');
+  assert.equal(limiter.status(publicIp, 'public').locked, false, 'LAN lock must not block public entry');
+  assert.equal(limiter.status(lanIp, 'public').locked, false, 'per-IP counters must not cross entry points');
+  limiter.clear(lanIp, 'lan');
+  assert.equal(limiter.status(lanIp, 'lan').locked, true, 'global lock stays time-based and is not cleared by one success');
+});
+
 test('status withholds the public address along with credentials when sensitive is off', async () => {
   const home = testHome('dsh-link-redact-');
   const port = 13390;
@@ -979,7 +998,12 @@ test('local PWA entry uses a classic script and a refreshed service-worker cache
   assert.match(html, /<script src="\.\/app\.js" defer><\/script>/);
   assert.doesNotMatch(html, /type="module"/, 'file:// WebView may block ES module scripts');
   const sw = readFileSync(join(process.cwd(), 'mobile', 'sw.js'), 'utf8');
-  assert.match(sw, /const CACHE = 'dsh-link-v6'/, 'bump cache when entry assets change');
+  assert.match(sw, /const CACHE = 'dsh-link-v7'/, 'bump cache when entry assets change');
+  const app = readFileSync(join(process.cwd(), 'mobile', 'app.js'), 'utf8');
+  assert.match(app, /gatewayStatus === 403 && result\.privateHost/, 'public 403 must not be read as LAN disabled');
+  assert.match(app, /function isPrivateHostname/, '403 classification needs a private-host check');
+  const client = readFileSync(join(process.cwd(), 'client', 'client.js'), 'utf8');
+  assert.doesNotMatch(client, /setCustom\(/, 'no undefined setCustom left in the settings panel');
 });
 
 test('admin console json-encodes inline script data against script-tag injection', async () => {

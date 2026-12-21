@@ -151,6 +151,43 @@ test('WebSocket frames are tunneled bidirectionally', async () => {
   }
 });
 
+test('upstream rejection of a WebSocket upgrade is returned instead of hanging', async () => {
+  const home = testHome('dsh-link-ws-reject-');
+  const dshPort = 13198;
+  const port = 13200;
+  const upstream = createServer();
+  upstream.on('upgrade', (_req, socket) => {
+    socket.end('HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n');
+  });
+  await new Promise((resolve) => upstream.listen(dshPort, HOST, resolve));
+  const service = await startService(home, port, dshPort);
+  try {
+    const statusCode = await new Promise((resolve, reject) => {
+      const key = randomBytes(16).toString('base64');
+      const req = httpRequest({
+        hostname: HOST, port, path: '/', method: 'GET',
+        headers: {
+          host: `${HOST}:${port}`,
+          connection: 'Upgrade',
+          upgrade: 'websocket',
+          'sec-websocket-key': key,
+          'sec-websocket-version': '13',
+        },
+      });
+      const timer = setTimeout(() => reject(new Error('upgrade rejection timed out')), 2500);
+      req.on('response', (res) => { clearTimeout(timer); resolve(res.statusCode); });
+      req.on('upgrade', () => { clearTimeout(timer); reject(new Error('unexpected 101 upgrade')); });
+      req.on('error', (err) => { clearTimeout(timer); reject(err); });
+      req.end();
+    });
+    assert.equal(statusCode, 401, 'gateway must forward the upstream rejection to the client');
+  } finally {
+    await service.dispose();
+    await new Promise((resolve) => upstream.close(resolve));
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
 test('upstream probe reports offline after DSH Web stops', async () => {
   const home = testHome('dsh-link-probe-');
   const dshPort = 13194;

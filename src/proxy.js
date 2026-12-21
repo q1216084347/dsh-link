@@ -270,7 +270,7 @@ export function createGatewayProxy({
         // 管理接口与 ?token= 直达共用同一套限速，避免从这里无限次猜 PIN。
         if (PROTECTED_MANAGEMENT_PATHS.has(pathname) && hostKind !== 'loopback') {
           const ip = clientIp(req);
-          const state = limiter.status(ip);
+          const state = limiter.status(ip, hostKind);
           if (state.locked) {
             if (pathname === '/dsh-link/admin') {
               writeUnauthorized(res, { isPublic: hostKind === 'public', error: 'locked', retryAfter: state.retryAfter });
@@ -293,7 +293,7 @@ export function createGatewayProxy({
               log(`dsh-link: bad management ?token= from ${ip}`);
             }
           } else {
-            limiter.clear(ip);
+            limiter.clear(ip, hostKind);
           }
         }
 
@@ -316,7 +316,7 @@ export function createGatewayProxy({
 
         // 登录提交：限速 → 校验 → 种持久 cookie → 回首页。
         if (pathname === '/dsh-link-login' && req.method === 'POST') {
-          const state = limiter.status(ip);
+          const state = limiter.status(ip, hostKind);
           if (state.locked) {
             writeUnauthorized(res, { isPublic: hostKind === 'public', error: 'locked', retryAfter: state.retryAfter });
             return;
@@ -326,7 +326,7 @@ export function createGatewayProxy({
             body += chunk;
             if (body.length > 1024) { req.destroy(); return; }
           }
-          const final = limiter.status(ip);
+          const final = limiter.status(ip, hostKind);
           if (final.locked) {
             writeUnauthorized(res, { isPublic: hostKind === 'public', error: 'locked', retryAfter: final.retryAfter });
             return;
@@ -344,7 +344,7 @@ export function createGatewayProxy({
             nextPath = '/';
           }
           if (checkPin(submitted, { host, settings })) {
-            limiter.clear(ip);
+            limiter.clear(ip, hostKind);
             res.writeHead(302, {
               location: nextPath === '/' ? '/?dsh-link-auth=1' : nextPath,
               'set-cookie': sessionCookie(access.token, sessionKey, hostKind, settings.getCredentialEpoch?.(hostKind) ?? 0),
@@ -362,7 +362,7 @@ export function createGatewayProxy({
         if (!access.ok) {
           let mayGuess = false;
           try { mayGuess = new URL(rawUrl, 'http://x').searchParams.has('token'); } catch { /* ignore */ }
-          const state = limiter.status(ip);
+          const state = limiter.status(ip, hostKind);
           if (state.locked) {
             writeUnauthorized(res, { isPublic: hostKind === 'public', error: 'locked', retryAfter: state.retryAfter });
             return;
@@ -374,7 +374,7 @@ export function createGatewayProxy({
           writeUnauthorized(res, { isPublic: hostKind === 'public', next: rawUrl });
           return;
         }
-        limiter.clear(ip);
+        limiter.clear(ip, hostKind);
 
         // ?token= 直达：在首个响应上种 cookie，后续子资源与 WS 自动携带。
         if (access.rawToken) {
@@ -527,7 +527,7 @@ export function createGatewayProxy({
         return;
       }
       const ip = clientIp(req);
-      const state = limiter.status(ip);
+      const state = limiter.status(ip, hostKind);
       if (state.locked) {
         clientSocket.write(`HTTP/1.1 429 Too Many Requests\r\nConnection: close\r\nRetry-After: ${state.retryAfter}\r\nContent-Length: 0\r\n\r\n`);
         clientSocket.destroy();
@@ -542,7 +542,7 @@ export function createGatewayProxy({
         clientSocket.destroy();
         return;
       }
-      limiter.clear(ip);
+      limiter.clear(ip, hostKind);
       const activeUpstream = currentUpstream();
       const authority = `${activeUpstream.host}:${activeUpstream.port}`;
       const path = withLaunchToken(stripAuthToken(stripDesktopMarkers(req.url || '/')), 'GET', req.headers.cookie, launchToken());
@@ -572,6 +572,19 @@ export function createGatewayProxy({
         upSocket.on('close', cleanup);
         clientSocket.on('error', () => upSocket.destroy());
         upSocket.on('error', () => clientSocket.destroy());
+      });
+      // 上游拒绝升级（401/404/500 等）时 Node 触发 response 而不是 upgrade。
+      // 不处理会让手机 WebSocket 一直挂在握手阶段，表现为“连接中/空白页”。
+      upReq.on('response', (proxyRes) => {
+        proxyRes.resume();
+        if (clientSocket.destroyed) return;
+        let raw = `HTTP/1.1 ${proxyRes.statusCode || 502} ${proxyRes.statusMessage || 'Bad Gateway'}\r\n`;
+        for (const [key, value] of Object.entries(proxyRes.headers)) {
+          if (Array.isArray(value)) for (const item of value) raw += `${key}: ${item}\r\n`;
+          else if (value !== undefined) raw += `${key}: ${value}\r\n`;
+        }
+        raw += 'Connection: close\r\n\r\n';
+        clientSocket.end(raw);
       });
       upReq.on('error', () => clientSocket.destroy());
       upReq.end();

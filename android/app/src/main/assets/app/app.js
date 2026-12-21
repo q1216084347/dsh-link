@@ -13,6 +13,18 @@ let renderSeq = 0;
 
 const DEVICE_ICON = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></svg>';
 
+// 403 只有在私网/本机地址上才表示「网关在、局域网开关关闭」。
+// 公网隧道的 403 多半是 Cloudflare 拦截或隧道已失效，不能当成网关可达。
+function isPrivateHostname(hostname) {
+  const h = String(hostname || '').toLowerCase().replace(/^\[|\]$/g, '');
+  if (!h) return false;
+  if (h === 'localhost' || h === '0.0.0.0' || h.endsWith('.local')) return true;
+  if (/^127\./.test(h)) return true;
+  if (/^10\./.test(h)) return true;
+  if (/^192\.168\./.test(h)) return true;
+  return /^172\.(1[6-9]|2\d|3[01])\./.test(h);
+}
+
 function toast(message) {
   const el = $('toast');
   el.textContent = message;
@@ -101,6 +113,8 @@ async function probeHost(host, timeoutMs = 1600) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   const base = String(host).replace(/\/$/, '');
+  let privateHost = false;
+  try { privateHost = isPrivateHostname(new URL(base).hostname); } catch { /* ignore */ }
   try {
     const [gatewayRes, upstreamRes] = await Promise.all([
       fetch(`${base}/dsh-link/health`, { signal: controller.signal, cache: 'no-store' }),
@@ -108,9 +122,9 @@ async function probeHost(host, timeoutMs = 1600) {
     ]);
     const gateway = gatewayRes.ok && !!(await gatewayRes.json().catch(() => null))?.ok;
     const upstream = upstreamRes.ok && !!(await upstreamRes.json().catch(() => null))?.ok;
-    return { gateway: !!gateway, dsh: !!upstream, gatewayStatus: gatewayRes.status, upstreamStatus: upstreamRes.status };
+    return { gateway: !!gateway, dsh: !!upstream, gatewayStatus: gatewayRes.status, upstreamStatus: upstreamRes.status, privateHost };
   } catch {
-    return { gateway: false, dsh: false };
+    return { gateway: false, dsh: false, privateHost };
   } finally {
     clearTimeout(timer);
   }
@@ -123,7 +137,8 @@ function setState(card, state, label) {
 }
 
 function stateFromProbe(result) {
-  if (result.gatewayStatus === 403) return ['off', '局域网已关闭 · 请在电脑端开启'];
+  if (result.gatewayStatus === 403 && result.privateHost) return ['off', '局域网已关闭 · 请在电脑端开启'];
+  if (result.gatewayStatus === 403) return ['off', '公网地址不可用 · 请检查隧道'];
   if (result.gatewayStatus === 401) return ['warn', '网关需要授权 · 请在浏览器完成登录'];
   if (result.dsh) return ['online', '桌面 DSH 在线 · 实时同步'];
   if (result.gateway) return ['warn', '网关在线 · 电脑端 DSH 未就绪'];
@@ -393,8 +408,11 @@ async function adminReachable(adminUrl) {
     // 必须校验网关自己的健康响应：公网隧道关闭后 Cloudflare 仍会返回错误页，
     // 旧逻辑只判断“请求没抛异常”，会把失效隧道误判为可达。
     const res = await fetch(`${base}/dsh-link/health`, { signal: controller.signal, cache: 'no-store' });
-    // 局域网来源在开关关闭时拿到 403，说明网关确实在、只是 LAN 被关闭；管理入口仍可用。
-    if (res.status === 403) return true;
+    // 只有私网/本机来源的 403 才说明网关在、只是 LAN 被关闭；
+    // 公网 403 多半是 Cloudflare 拦截或隧道失效，不能据此打开控制台。
+    if (res.status === 403) {
+      try { return isPrivateHostname(new URL(base).hostname); } catch { return false; }
+    }
     if (!res.ok) return false;
     const data = await res.json().catch(() => null);
     return data?.ok === true && data?.service === 'dsh-link';
