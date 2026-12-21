@@ -166,6 +166,7 @@ export function createGatewayProxy({
   const authCookieNames = new Set();
   const sockets = new Set();
   const upstreamSockets = new Set();
+  let lastUpstreamErrorLogAt = 0;  // 上游连接错误日志节流（WS 重连风暴下避免刷屏）
 
   function currentUpstream() {
     try {
@@ -467,7 +468,11 @@ export function createGatewayProxy({
             proxyRes.on('error', () => res.end());
           });
           proxyReq.on('error', (err) => {
-            log(`dsh-link: upstream error ${err?.message || err}`);
+            const now = Date.now();
+            if (now - lastUpstreamErrorLogAt > 10_000) {
+              lastUpstreamErrorLogAt = now;
+              log(`dsh-link: upstream error ${err?.message || err}`);
+            }
             // 桌面进程可能刚重启换了端口：连接失败时立即触发一次重发现。
             if (resolveUpstream) void Promise.resolve(onUpstreamError()).catch(() => {});
             if (!res.headersSent) {
@@ -493,6 +498,10 @@ export function createGatewayProxy({
   server.on('connection', (socket) => {
     sockets.add(socket);
     socket.on('close', () => sockets.delete(socket));
+    // 关键：客户端（手机 WebView / 探测脚本）连接被 RST 时会触发 socket 的
+    // 'error'（ECONNRESET / EPIPE）。Node 对未监听的 'error' 事件会直接 throw，
+    // 导致整个网关进程崩溃。挂一个无害处理器即可，连接清理交给 'close'。
+    socket.on('error', () => { /* client disconnect; ignore */ });
   });
 
   // WebSocket 透传：DSH 的事件流 / RPC 都走这里，必须原样转发。

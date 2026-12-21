@@ -1167,3 +1167,34 @@ test('desktop direct mode retries once after upstream 401 and follows rediscover
     rmSync(home, { recursive: true, force: true });
   }
 });
+
+// P0 回归：客户端 socket 被 RST（手机 WebView 断连/探测脚本超时）时，
+// 未监听的 socket 'error' 事件会让 Node 抛出未捕获异常、直接干掉整个网关进程。
+// 这里主动制造一次 RST，确认网关仍存活且能继续服务。
+test('gateway survives a client socket reset (ECONNRESET) without crashing', async () => {
+  const home = testHome('dsh-link-reset-');
+  const dshPort = 13360;
+  const port = 13361;
+  const mock = await mockDsh(dshPort);
+  const settings = createSettings(home);
+  const service = createDshLinkService({ home, port, dshPort, settings, sessionKey: randomSessionKey(), host: '127.0.0.1', log: () => {} });
+  await service.start();
+  try {
+    // 建立一个 TCP 连接后立刻用 RST 强制断开，模拟对端异常关闭。
+    await new Promise((resolve) => {
+      const socket = createConnection({ host: '127.0.0.1', port });
+      socket.on('connect', () => socket.resetAndDestroy());
+      // 服务端可能已经关闭连接，两端都算完成。
+      socket.on('error', () => resolve());
+      socket.on('close', () => resolve());
+    });
+    // 给未捕获异常一个事件循环 tick 的时间暴露出来。
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    const health = await rawRequest(port, '/dsh-link/health');
+    assert.equal(health.status, 200, 'gateway must still be alive after a client RST');
+  } finally {
+    await service.dispose();
+    mock.close();
+    rmSync(home, { recursive: true, force: true });
+  }
+});

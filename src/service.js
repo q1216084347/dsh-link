@@ -83,6 +83,8 @@ export function createDshLinkService({
   let desktopRetryTimer = null;
   let desktopRetryCount = 0;
   let desktopReady = false;
+  let resolveInFlight = null;   // 合并并发重发现，避免 WS 重连风暴下反复全端口扫描
+  let lastFailureLogAt = 0;     // 失败日志节流，避免刷屏
   const fallbackPort = dshPort;
 
   function activeDshPort() { return desktopWeb?.port || fallbackPort; }
@@ -105,41 +107,62 @@ export function createDshLinkService({
     desktopRetryTimer.unref?.();
   }
 
-  async function resolveDesktopWeb() {
-    if (!desktop) return false;
+  // 手机 WebSocket 频繁重连会不断触发 onUpstreamError → resolveDesktopWeb。
+  // 并发合并：同一时刻的重发现只跑一次；成功日志只在端口/状态真正变化时打印。
+  function resolveDesktopWeb() {
+    if (!desktop) return Promise.resolve(false);
+    if (resolveInFlight) return resolveInFlight;
+    resolveInFlight = doResolveDesktopWeb().finally(() => { resolveInFlight = null; });
+    return resolveInFlight;
+  }
+
+  async function doResolveDesktopWeb() {
+    const wasReady = desktopReady;
+    const oldPort = desktopWeb?.port;
+    let ok = false;
     if (desktopResolver) {
       const injected = await desktopResolver();
-      if (!injected) { desktopReady = false; scheduleQuickRetry(); return false; }
-      desktopWeb = { port: injected.port, authority: injected.authority || `127.0.0.1:${injected.port}`, secret: injected.secret };
-      desktopReady = true;
-      clearQuickRetry();
-      return true;
+      if (injected) {
+        desktopWeb = { port: injected.port, authority: injected.authority || `127.0.0.1:${injected.port}`, secret: injected.secret };
+        ok = true;
+      }
+    } else {
+      // 桌面进程重启可能更换浏览器会话密钥，凭据文件是权威来源，每次重发现都重读，
+      // 不能一直复用缓存的旧 secret，否则重签的 cookie 会持续被上游判为 401。
+      const secret = await readBrowserSecret(home).catch(() => null) || desktopWeb?.secret || null;
+      if (!secret) {
+        log('dsh-link: 桌面直连缺少浏览器会话密钥');
+      } else if (desktopWeb?.port && await verifyDesktopWeb(desktopWeb.port, secret)) {
+        // 端口仍有效：只刷新 secret，不扫端口、不打日志。
+        desktopWeb = { ...desktopWeb, secret };
+        ok = true;
+      } else {
+        // 传静默 log：发现逻辑内部的「已发现/密钥被拒/未发现」由本层统一按需输出，
+        // 避免每次 WS 重连都刷屏。真正的失败诊断下面节流打印。
+        const found = await discoverDesktopWeb({ home, secret, excludePorts: [listenPort], log: () => {} });
+        if (found && found.verified && found.secret) {
+          desktopWeb = { port: found.port, authority: found.authority, secret: found.secret };
+          ok = true;
+        }
+      }
     }
-    // 桌面进程重启可能更换浏览器会话密钥，凭据文件是权威来源，每次重发现都重读，
-    // 不能一直复用缓存的旧 secret，否则重签的 cookie 会持续被上游判为 401。
-    const secret = await readBrowserSecret(home).catch(() => null) || desktopWeb?.secret || null;
-    if (!secret) { log('dsh-link: 桌面直连缺少浏览器会话密钥'); scheduleQuickRetry(); return false; }
-    // 现有端口仍有效时直接复用，避免每次请求都扫端口。
-    if (desktopWeb?.port && await verifyDesktopWeb(desktopWeb.port, secret)) {
-      // 关键：必须用这次读到的 secret 刷新缓存。桌面进程重启会更换浏览器会话密钥，
-      // 只重读局部变量而不写回 desktopWeb.secret，后续 signDesktopCookie 仍用旧密钥，
-      // 上游会持续返回「dsh web authentication required」，401 重试也永远无法恢复。
-      desktopWeb = { ...desktopWeb, secret };
-      desktopReady = true;
+
+    desktopReady = ok;
+    if (ok) {
       clearQuickRetry();
-      return true;
+      // 只在「从离线恢复」或「端口变化」时打印，避免稳定状态下反复刷屏。
+      if (!wasReady || oldPort !== desktopWeb.port) {
+        log(`dsh-link: 桌面直连已就绪 :${desktopWeb.port}（与桌面界面同进程，实时同步）`);
+      }
+    } else {
+      scheduleQuickRetry();
+      const now = Date.now();
+      if (now - lastFailureLogAt > 10_000) {
+        lastFailureLogAt = now;
+        log('dsh-link: 桌面 DSH Web 暂不可达，正在后台重发现（局域网/已连接会话不受影响）');
+      }
     }
-    const found = await discoverDesktopWeb({ home, secret, excludePorts: [listenPort], log });
-    if (found && found.verified && found.secret) {
-      desktopWeb = { port: found.port, authority: found.authority, secret: found.secret };
-      desktopReady = true;
-      clearQuickRetry();
-      log(`dsh-link: 桌面直连已就绪 :${found.port}（与桌面界面同进程，实时同步）`);
-      return true;
-    }
-    desktopReady = false;
-    scheduleQuickRetry();
-    return false;
+    return ok;
   }
 
   function watchDesktopWeb() {

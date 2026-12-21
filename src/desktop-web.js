@@ -182,10 +182,10 @@ export async function probeDesktopWebPort(port, secret, { timeoutMs = 1200, retr
  * 发现桌面 DSH 的 Web 端口。桌面进程每次启动会随机选端口，
  * 因此按「本机监听端口 + 凭据签名验证」识别，不写死端口、不看认证文案。
  */
-export async function discoverDesktopWeb({ home, secret, excludePorts = [], log = () => {} } = {}) {
+export async function discoverDesktopWeb({ home, secret, excludePorts = [], log = () => {}, listPorts = listListeningPorts } = {}) {
   let key = secret || (home ? await readBrowserSecret(home).catch(() => null) : null);
   if (!key) { log('dsh-link: 未找到 DSH 浏览器会话密钥'); return null; }
-  const candidates = (await listListeningPorts()).filter((p) => !excludePorts.includes(p));
+  const candidates = (await listPorts()).filter((p) => !excludePorts.includes(p));
   // 桌面 DSH 通常是较高端口，先试高位以提高命中速度；并发限制避免瞬时打开太多连接。
   const ordered = [...candidates].sort((a, b) => b - a);
 

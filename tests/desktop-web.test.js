@@ -47,7 +47,7 @@ for (const [index, challenge] of AUTH_CHALLENGES.entries()) {
     const secret = Buffer.alloc(32, 11 + index);
     const server = await startMockDshWeb(port, secret, challenge);
     try {
-      const found = await discoverDesktopWeb({ secret });
+      const found = await discoverDesktopWeb({ secret, listPorts: async () => [port] });
       assert.ok(found, 'desktop web must be discovered');
       assert.equal(found.port, port);
       assert.equal(found.authority, `127.0.0.1:${port}`);
@@ -64,7 +64,7 @@ test('discoverDesktopWeb still works when DSH ships a completely new auth wordin
   const unknownChallenge = '<!doctype html><title>Approve this connection</title><p>Use your browser to continue.</p>';
   const server = await startMockDshWeb(port, secret, unknownChallenge);
   try {
-    const found = await discoverDesktopWeb({ secret });
+    const found = await discoverDesktopWeb({ secret, listPorts: async () => [port] });
     assert.ok(found, 'unknown challenge text must not break discovery');
     assert.equal(found.port, port);
     assert.equal(found.verified, true);
@@ -80,7 +80,7 @@ test('discoverDesktopWeb accepts a different SPA mount point', async () => {
   const page = '<!doctype html><html><head><title>DeepSeek Harness</title></head><body><div id="app">ok</div><script src="/a.js"></script></body></html>';
   const server = await startMockDshWeb(port, secret, 'whatever', page);
   try {
-    const found = await discoverDesktopWeb({ secret });
+    const found = await discoverDesktopWeb({ secret, listPorts: async () => [port] });
     assert.ok(found, 'page structure changes must not break discovery');
     assert.equal(found.port, port);
     assert.equal(found.title, 'DeepSeek Harness');
@@ -101,7 +101,7 @@ test('probeDesktopWebPort reports auth-rejected when the signature does not matc
     assert.equal(result.bareStatus, 401);
     assert.equal(result.authedStatus, 401);
 
-    const found = await discoverDesktopWeb({ secret: wrongSecret });
+    const found = await discoverDesktopWeb({ secret: wrongSecret, listPorts: async () => [port] });
     assert.equal(found, null, 'discovery must not report a false positive with a wrong key');
   } finally {
     await new Promise((resolve) => server.close(resolve));
@@ -223,7 +223,7 @@ test('discoverDesktopWeb refreshes a stale secret from credentials before giving
   });
   await new Promise((resolve) => server.listen(port, '127.0.0.1', resolve));
   try {
-    const found = await discoverDesktopWeb({ home, secret: staleSecret });
+    const found = await discoverDesktopWeb({ home, secret: staleSecret, listPorts: async () => [port] });
     assert.ok(found, 'must recover by re-reading credentials when the cached secret is stale');
     assert.equal(found.port, port);
     assert.equal(found.verified, true);
